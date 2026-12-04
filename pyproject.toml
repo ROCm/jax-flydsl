@@ -17,7 +17,7 @@ dependencies = [
   "jax>=0.10.0",
   # Tested on 0.3.2 and 0.4.2. The bridge uses FlyDSL compiler internals, so cap
   # below the next minor release until it has been tested against it.
-  "flydsl>=0.3.2,<0.5",
+  "flydsl>=0.3.2,<0.6",
   # FlyDSL's compiler.jit_argument imports torch unconditionally, so importing
   # jax_flydsl needs it even though nothing here calls torch. On ROCm, install the
   # CPU or ROCm build first (setup_env.sh does); pip will not replace it.
