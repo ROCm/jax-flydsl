@@ -1,0 +1,18 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+#
+# Reference: https://github.com/gitleaks/gitleaks#gitleaksignore
+#
+# One finding fingerprint per line, copied from a gitleaks report
+# (`<commit>:<path>:<rule-id>:<line>`). A line starting with # is a
+# comment and suppresses nothing. Remove the leading # to activate an
+# example:
+#
+#   3f2a9c1e...:tests/fixtures/creds.py:generic-api-key:12
+#
+# Entries here combine with a .gitleaksignore at the repository root.
+
+# False positive: a GPU tile-offset variable in attention kernel code (old path), not a credential.
+2746c1889fd9aa8e02efa80091bd406ca2fbad35:jax_flydsl/_flydsl_attn/attention/flash_attn_utils.py:generic-api-key:5839
+78c65fcf85d6ee4e1c87abf489402fdc39b2a58e:jax_flydsl/_flydsl_attn/attention/flash_attn_utils.py:generic-api-key:5839
+2d14b0375fb74e27e6bdfe15ca6e9b3194be9506:jax_flydsl/_flydsl_attn/attention/flash_attn_utils.py:generic-api-key:5839
