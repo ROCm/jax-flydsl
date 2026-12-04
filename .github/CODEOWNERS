@@ -3,7 +3,7 @@
 #   https://help.github.com/en/articles/about-code-owners
 #
 # This file itself
-/.github/CODEOWNERS     @ROCm/rocm-security-gh-admins
+/.github/CODEOWNERS     @ROCm/rocm-security-gh-admins @AratiGanesh
 #
 # Default owners for everything in the repo.
-*   @araganes_amdeng
+*   @AratiGanesh @mminutoli
