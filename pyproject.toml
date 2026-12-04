@@ -1,0 +1,61 @@
+[project]
+name = "jax-flydsl"
+dynamic = ["version"]
+description = "JAX integration for FlyDSL GPU kernels on AMD ROCm"
+readme = "README.md"
+requires-python = ">=3.12"  # the only version tested
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  # Tested on 0.10.0 and 0.11.1. The bridge reaches into jax._src, so older releases are untested.
+  "jax>=0.10.0",
+  # Tested on 0.3.2 and 0.4.2. The bridge uses FlyDSL compiler internals, so cap
+  # below the next minor release until it has been tested against it.
+  "flydsl>=0.3.2,<0.5",
+  # FlyDSL's compiler.jit_argument imports torch unconditionally, so importing
+  # jax_flydsl needs it even though nothing here calls torch. On ROCm, install the
+  # CPU or ROCm build first (setup_env.sh does); pip will not replace it.
+  "torch",
+]
+
+[project.optional-dependencies]
+tests = [
+  "pytest>=7.0",
+]
+
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["jax_flydsl*"]
+namespaces = false  # a directory without __init__.py (stale pycache, say) is not a package
+
+[tool.setuptools.package-data]
+jax_flydsl = ["_flydsl_bridge.c", "THIRD_PARTY_NOTICES.md", "licenses/*"]
+# Without it the MXFP8 grouped kernel silently falls back to default tiles.
+"jax_flydsl.kernels.grouped_gemm" = ["*_tuned.json"]
+
+[tool.setuptools.dynamic]
+version = {attr = "jax_flydsl.version.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+addopts = "-v --tb=short -p no:hypothesispytest"
+markers = [
+    "integration: requires the FlyDSL compiler wheel (kernels are vendored in jax_flydsl/kernels/); auto-skips if absent",
+    "multi_gpu: requires >= 2 visible devices; auto-skips otherwise",
+]
+# Add the repo root to sys.path so pytest can resolve `from examples.X import ...`,
+# `from tests._launchers import ...`, and `from benchmarks.X import ...`. The FlyDSL
+# device kernels are vendored in-package (jax_flydsl/kernels/), so no external
+# checkout or PYTHONPATH is needed.
+pythonpath = ["."]
