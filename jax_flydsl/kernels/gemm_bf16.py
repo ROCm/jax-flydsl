@@ -17,8 +17,10 @@
 # n_tail through to the shared NN/TN body (upstream drops it, so a TN store past
 # a ragged N edge is unmasked); the dense launchers _compile_dense_nt and
 # _compile_dense_nn_tn are added for jax_flydsl.ops.gemm_bf16 (Primus-Turbo
-# launches these tiles from its torch layer); and nt_vmcnt outside 0..3 is
-# rejected (check_nt_vmcnt) instead of silently racing.
+# launches these tiles from its torch layer); nt_vmcnt outside 0..3 is
+# rejected (check_nt_vmcnt) instead of silently racing; and Primus-Turbo
+# 0cec90ff4 (#724), the b0 lgkmcnt drain before the main loop's first phase
+# barrier, is applied by hand.
 ###############################################################################
 
 """Primus-Turbo dense BF16 GEMM kernel (FlyDSL)."""
@@ -47,7 +49,7 @@ from jax_flydsl.kernels.gemm_helper import (
     wait_barrier,
     xcd_remap_pid,
 )
-from jax_flydsl.kernels.prims import ceildiv
+from jax_flydsl.kernels.prims import _lds_barrier, ceildiv
 
 # isort: on
 
@@ -220,7 +222,14 @@ def dense_mma_pipeline_bf16(
         b0_frag = b_s2r.load(b_cur0)
         a0_frag = a_s2r.load(a_cur0)
         a_g2s.load(a_next1, A1_gl_offset + (k + 1) * a_k_step)
-        rocdl.s_barrier()
+        # When the prologue barrier is wave_hi 1's alone (non-persistent), wave_hi 0 runs one barrier ahead
+        # and refills b_cur0 right after its next barrier, which pairs with this one; s_barrier waits on no
+        # counter, so wave_hi 1's b0 reads must retire (lgkmcnt(0)) before it. Persistent, every wave runs
+        # that barrier and no group runs ahead.
+        if const_expr(persistent):
+            rocdl.s_barrier()
+        else:
+            _lds_barrier()
 
         rocdl.sched_barrier(0)
         c00_frag = _mma(0, c00_frag, a0_frag, b0_frag)
