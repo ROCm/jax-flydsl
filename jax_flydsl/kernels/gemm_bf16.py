@@ -15,9 +15,10 @@
 # Code no jax-flydsl op uses is removed.
 # Local changes: imports point at jax_flydsl.kernels; gemm_bf16_tn_tile passes
 # n_tail through to the shared NN/TN body (upstream drops it, so a TN store past
-# a ragged N edge is unmasked); and the dense launchers _compile_dense_nt and
+# a ragged N edge is unmasked); the dense launchers _compile_dense_nt and
 # _compile_dense_nn_tn are added for jax_flydsl.ops.gemm_bf16 (Primus-Turbo
-# launches these tiles from its torch layer).
+# launches these tiles from its torch layer); and nt_vmcnt outside 0..3 is
+# rejected (check_nt_vmcnt) instead of silently racing.
 ###############################################################################
 
 """Primus-Turbo dense BF16 GEMM kernel (FlyDSL)."""
@@ -49,6 +50,21 @@ from jax_flydsl.kernels.gemm_helper import (
 from jax_flydsl.kernels.prims import ceildiv
 
 # isort: on
+
+# nt_vmcnt is the per-iteration ``s_waitcnt vmcnt`` of the fixed-K pipeline's main loop, the wait on
+# its G2S (global to LDS) loads. On gfx950, 4 or more gives nondeterministic output, and a negative
+# value drops the wait entirely. The bound of 3 was established at 256x256 tiles; other tile shapes
+# issue a different number of loads per step and are not verified beyond the default.
+NT_VMCNT_MAX = 3
+
+
+def check_nt_vmcnt(nt_vmcnt):
+    """Raise unless ``nt_vmcnt`` is an int in ``0..NT_VMCNT_MAX``; a bad value races silently."""
+    if isinstance(nt_vmcnt, bool) or not isinstance(nt_vmcnt, int) or not 0 <= nt_vmcnt <= NT_VMCNT_MAX:
+        raise ValueError(
+            f"nt_vmcnt={nt_vmcnt!r}: must be an int in 0..{NT_VMCNT_MAX}; larger values let the main loop "
+            "read LDS before its loads land, and negative ones drop the wait"
+        )
 
 
 def _make_shared_storage(BLOCK_M, BLOCK_N, chunk_stride=1024):
@@ -126,6 +142,7 @@ def dense_mma_pipeline_bf16(
     # Drain counts are stated in loads still in flight, not derived from the block shape.
     N_LDS_STEPS_A = a_g2s.n_load_steps
     N_LDS_STEPS_B = b_g2s.n_load_steps
+    check_nt_vmcnt(nt_vmcnt)
 
     a_cur0 = lds.A_lds_cur_0
     a_cur1 = lds.A_lds_cur_1
@@ -747,6 +764,7 @@ def _compile_dense_nt(
     num_xcd: int = 8,
     out_fp16: bool = False,
 ):
+    check_nt_vmcnt(nt_vmcnt)
     assert BLOCK_M >= 128 and BLOCK_N >= 256 and BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
     assert GROUP_M >= 1
     SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N)
@@ -816,6 +834,7 @@ def _compile_dense_nn_tn(
     a_transpose=False,
     n_tail=0,  # N % BLOCK_N; 0 lets the tile store without a column mask
 ):
+    check_nt_vmcnt(nt_vmcnt)
     SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N)
     tile_fn = gemm_bf16_tn_tile if a_transpose else gemm_bf16_nn_tile
 

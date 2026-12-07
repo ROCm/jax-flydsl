@@ -18,7 +18,7 @@ Forked from Primus-Turbo primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kern
 flydsl_call), launcher buffer params are annotated ``fx.Tensor`` (flydsl_call needs
 them to classify params), the NT/NN compiles are lru_cached like the wgrad one
 already was, and the persistent ``cap_cu`` grid is
-not supported.
+not supported, and the NT/NN compiles reject nt_vmcnt outside 0..3.
 
 The variable-K kernel:
 
@@ -56,6 +56,7 @@ from flydsl.expr.utils.arith import ArithValue
 
 from jax_flydsl.kernels.gemm_bf16 import (
     _make_shared_storage,
+    check_nt_vmcnt,
     gemm_bf16_nn_tile,
     gemm_bf16_nt_tile,
 )
@@ -512,6 +513,7 @@ def _compile_grouped_bf16_nt(
     out_fp16=False,
     cap_cu=0,
 ):
+    check_nt_vmcnt(nt_vmcnt)
     # cap_cu > 0 reserves CUs for a co-running kernel: a fixed grid of cap_cu WGs strides the
     # tile space instead of one WG per tile. cap_cu = 0 keeps the one-tile-per-WG launch the
     # full-device path was tuned on, byte for byte.
@@ -628,6 +630,7 @@ def _compile_grouped_bf16_nn(
     out_fp16=False,
     cap_cu=0,
 ):
+    check_nt_vmcnt(nt_vmcnt)
     # See _compile_grouped_bf16_nt: cap_cu = 0 keeps the tuned one-tile-per-WG launch.
     persistent = cap_cu > 0
     N_BLOCKS_M = M_TILES
