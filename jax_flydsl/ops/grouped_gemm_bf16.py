@@ -39,11 +39,12 @@ def _check_bf16(name: str, *xs: jax.Array) -> None:
 
 
 
-def _m_tile_table(group_offsets: jax.Array, upper: int) -> jax.Array:
+def _m_tile_table(group_offsets: jax.Array, upper: int, _method: str = "compare_all") -> jax.Array:
     """(expert, first row, row count) per M tile, flattened; one expert per tile.
 
     Cut on the device from the offsets, so building it costs no host sync. Tiles past
-    the last live one get zero rows and do nothing.
+    the last live one get zero rows and do nothing. ``group_offsets`` must be
+    non-decreasing, as ``checked_offsets`` makes them; ``_method`` is for tests.
     """
     offs = group_offsets.astype(jnp.int32)
     lens = offs[1:] - offs[:-1]
@@ -51,7 +52,10 @@ def _m_tile_table(group_offsets: jax.Array, upper: int) -> jax.Array:
     first = jnp.cumsum(blocks) - blocks
     idx = jnp.arange(upper, dtype=jnp.int32)
     # side="right" skips empty experts, whose first tile index equals the next expert's.
-    g = jnp.clip(jnp.searchsorted(first, idx, side="right") - 1, 0, lens.shape[0] - 1)
+    # compare_all is one [upper, G] compare and a sum (17k int32 at 544 tiles, G=32). The default
+    # method is a while loop, which XLA does not fuse, so it stays a separate loop on every
+    # call; inside a lax.scan over layers, that is once per layer.
+    g = jnp.clip(jnp.searchsorted(first, idx, side="right", method=_method) - 1, 0, lens.shape[0] - 1)
     local = idx - first[g]
     live = idx < first[-1] + blocks[-1]
     rows = jnp.where(live, jnp.clip(lens[g] - local * BLOCK_M, 0, BLOCK_M), 0)
