@@ -20,6 +20,8 @@ __all__ = [
     "grouped_gemm_bf16",
     "grouped_gemm_bf16_nt",
     "grouped_gemm_bf16_nn",
+    "grouped_gemm_bf16_nt_scatter",
+    "grouped_gemm_bf16_nn_scatter",
     "grouped_gemm_bf16_wgrad",
     "grouped_gemm_bf16_wgrad_accum",
     "grouped_gemm_mxfp8",
@@ -53,7 +55,9 @@ from jax_flydsl.ops.gemm_bf16 import (
 from jax_flydsl.ops.grouped_gemm_bf16 import (
     grouped_gemm_bf16,
     grouped_gemm_bf16_nn,
+    grouped_gemm_bf16_nn_scatter,
     grouped_gemm_bf16_nt,
+    grouped_gemm_bf16_nt_scatter,
     grouped_gemm_bf16_wgrad,
     grouped_gemm_bf16_wgrad_accum,
 )

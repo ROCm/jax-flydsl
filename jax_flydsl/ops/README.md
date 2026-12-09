@@ -223,6 +223,26 @@ updated in place: donate it to the enclosing `jax.jit` or carry it through a `la
 every call. `round_bf16=True` rounds `dw` to bf16 first, which makes the result bit-identical to
 `grouped_gemm_bf16_wgrad` plus a float32 add; it has no default. Not differentiable.
 
+`grouped_gemm_bf16_nn_scatter(a, w, offsets, dst_row, row_scale=None, dst=None, dst_rows=None, store_c="all", zero_outside_groups=True)` and
+`grouped_gemm_bf16_nt_scatter(...)` (same arguments, `w` `[G, N, K]`) compute `grouped_gemm_bf16_nn` / `_nt` and, in
+the same store, write rows of the result to a second buffer `dst` `[Q, N]`. In an MoE layer this is the combine after
+the down projection, or the dispatch backward after the up projection's dgrad, for tokens with a single kept slot:
+top-1 models, or top-k under expert parallelism, where many tokens keep one local slot. On one device with every
+expert local and top-k > 1, no token has a single slot and nothing is scattered. Returns `(C, dst)`.
+
+| Item | Contract |
+|---|---|
+| Scattered value | `dst[dst_row[r]] = bf16(f32(C[r]) * row_scale[r] + 0.0)` for each row `r` inside the groups; `C[r]` is the bf16 row the plain op returns; without `row_scale` it is `C[r]` with `-0.0` made `+0.0` |
+| `dst_row` | `[M]` integer. Outside `[0, Q)` (negative, `>= Q`, any width): not scattered. In-range entries must be distinct (unchecked); a duplicate gives an undefined `dst` row |
+| `row_scale` | `[M]` float32 or None |
+| `dst=None` | needs `dst_rows=Q`, a static int (each Q compiles its own kernel); a zero buffer is used, so unscattered rows are 0 |
+| `dst` given | `[Q, N]` bf16, updated in place (aliased); rows nobody scatters to keep their values. Donate it or carry it through a `lax.scan`, or XLA copies it first; under `jax.vmap` each batch element updates its own copy |
+| `store_c="all"` | C as the plain op returns it: zero outside the groups unless `zero_outside_groups=False` |
+| `store_c="unscattered"` | only C rows inside the groups that are not scattered are defined |
+| `store_c="none"` | C is not stored; returned as None |
+| Shapes | bf16 only; N a multiple of 256; K as for the plain ops; `Q * N * 2 < 2**31` bytes |
+| Gradient | none: `jax.grad` through either op raises |
+
 ## Attention
 
 ```python

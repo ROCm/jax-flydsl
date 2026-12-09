@@ -244,7 +244,7 @@ jax_flydsl/                  the bridge
   _env.py                    detects ROCM_PATH / LLVM_PATH / XLA_FLAGS on import
   device_utils.py            dtype tables, GPU arch detection
   ops/                       JAX side: one differentiable op per module
-    grouped_gemm_bf16.py     grouped_gemm_bf16 + _nt / _nn / _wgrad / _wgrad_accum
+    grouped_gemm_bf16.py     grouped_gemm_bf16 + _nt / _nn / _wgrad / _wgrad_accum / _nn_scatter / _nt_scatter
     grouped_gemm_mxfp8.py    grouped_gemm_mxfp8 + _nt / _wgrad; fused MoE MLP pieces:
                              _gate_up, _glu, _nt_glu, pack_glu_columns, unpack_glu_columns
     glu_mlp.py               grouped_glu_down_mxfp8: GLU + down projection in one op
@@ -255,7 +255,7 @@ jax_flydsl/                  the bridge
     flash_attn.py            flash_attn, causal_flash_attn_varlen (causal attention, fwd + bwd)
     _ragged.py               int64 index tables for the kernels (internal)
   kernels/                   FlyDSL side: no JAX imports; mostly the same module names as ops/
-    grouped_gemm/            bf16 and MXFP8 grouped GEMM, GLU epilogue, tuned tile configs (*.json)
+    grouped_gemm/            bf16 and MXFP8 grouped GEMM, GLU and row-scatter epilogues, tuned tile configs (*.json)
     quantize/                MXFP8 quantizers, incl. the GLU-fused one
     attention/               ROCm/FlyDSL's gfx950 attention kernels, vendored (see jax_flydsl/THIRD_PARTY_NOTICES.md)
     gemm_bf16.py, swiglu.py  dense GEMM and SwiGLU

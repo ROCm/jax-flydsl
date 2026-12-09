@@ -24,7 +24,12 @@ weight-gradient building blocks with no VJP of their own.
 
 ``grouped_gemm_bf16_wgrad_accum`` runs the weight gradient with a store that adds it into one layer of a stacked
 float32 accumulator, for gradient accumulation across layers or microbatches without a bf16 gradient in between.
+
+``grouped_gemm_bf16_nn_scatter`` and ``grouped_gemm_bf16_nt_scatter`` also write chosen rows of the output, scaled,
+to rows of a second buffer (an MoE combine or dispatch backward for tokens with one kept slot). Not differentiable.
 """
+
+import operator
 
 import jax
 import jax.numpy as jnp
@@ -367,6 +372,170 @@ def grouped_gemm_bf16_wgrad_accum(
     )
     new = tuple(o.reshape(p.shape) for o, p in zip(outs[:n_parts], parts))
     return new if isinstance(acc, (tuple, list)) else new[0]
+
+
+# Which rows of C a scatter GEMM still stores: every row, only the rows it does not scatter, or none.
+SCATTER_STORE_C = ("all", "unscattered", "none")
+
+
+def _dst_row_i32(name: str, dst_row: jax.Array, total_m: int, q: int) -> jax.Array:
+    """Validate a ``[M]`` scatter destination table for ``q`` destination rows and return it as int32.
+
+    Entries outside ``[0, q)`` become ``-1`` (not scattered) before the int32 cast, so a wide integer such as
+    ``2**32 + 5`` is dropped instead of wrapping to row 5.
+    """
+    if dst_row.shape != (total_m,) or not jnp.issubdtype(dst_row.dtype, jnp.integer):
+        raise ValueError(f"{name}: dst_row must be a [M]={total_m} integer array, got {dst_row.shape} {dst_row.dtype}")
+    ok = dst_row >= 0
+    if q <= int(jnp.iinfo(dst_row.dtype).max):
+        ok = ok & (dst_row < q)
+    # Cast only in-range values, then mark the rest: -1 does not exist in an unsigned dtype.
+    return jnp.where(ok, jnp.where(ok, dst_row, 0).astype(jnp.int32), -1)
+
+
+def _scatter_args(name, total_m, n, dst_row, row_scale, dst, dst_rows, store_c):
+    """Check the scatter-only arguments; returns ``(dst_row as int32, Q)``."""
+    if store_c not in SCATTER_STORE_C:
+        raise ValueError(f"{name}: store_c must be one of {SCATTER_STORE_C}, got {store_c!r}")
+    if dst_rows is not None:
+        try:
+            dst_rows = operator.index(dst_rows)
+        except TypeError:
+            raise TypeError(f"{name}: dst_rows must be a static Python int, got {type(dst_rows).__name__}") from None
+    if n % BLOCK_N:
+        raise ValueError(f"{name}: N={n} must be a multiple of {BLOCK_N} for the scatter epilogue")
+    if row_scale is not None and (row_scale.shape != (total_m,) or row_scale.dtype != jnp.float32):
+        raise ValueError(f"{name}: row_scale must be float32 [M]={total_m}, got {row_scale.dtype}{row_scale.shape}")
+    if dst is not None:
+        if dst.dtype != jnp.bfloat16 or dst.ndim != 2 or dst.shape[1] != n:
+            raise ValueError(f"{name}: dst must be bfloat16 [Q, N={n}], got {dst.dtype}{dst.shape}")
+        if dst_rows is not None and dst_rows != dst.shape[0]:
+            raise ValueError(f"{name}: dst_rows={dst_rows} does not match dst {dst.shape}")
+        dst_rows = dst.shape[0]
+    elif dst_rows is None:
+        raise ValueError(f"{name}: pass dst or dst_rows")
+    if dst_rows < 1:
+        raise ValueError(f"{name}: dst needs at least one row, got {dst_rows}")
+    if dst_rows * n * 2 >= 2**31 - 1:
+        raise ValueError(f"{name}: dst [{dst_rows}, {n}] bf16 needs byte offsets past 2**31")
+    return _dst_row_i32(name, dst_row, total_m, dst_rows), dst_rows
+
+
+def _grouped_scatter(layout, a, b, group_offsets, dst_row, row_scale, dst, dst_rows, store_c, zero_outside_groups, group_m):
+    from jax_flydsl.kernels.grouped_gemm.grouped_gemm_bf16 import _compile_grouped_bf16_scatter, m_tile_upper_bound
+
+    name = f"grouped_gemm_bf16_{layout}_scatter"
+    _check_bf16(name, a, b)
+    k_axis = 1 if layout == "nn" else 2
+    if a.ndim != 2 or b.ndim != 3 or b.shape[k_axis] != a.shape[1]:
+        want = "[G, K, N]" if layout == "nn" else "[G, N, K]"
+        raise ValueError(f"{name}: need a [M, K] and b {want}, got {a.shape} and {b.shape}")
+    total_m, k = a.shape
+    n = b.shape[2] if layout == "nn" else b.shape[1]
+    group_offsets = checked_offsets(name, group_offsets, b.shape[0], total_m)
+    if k % BLOCK_K or k < 2 * BLOCK_K:
+        raise ValueError(f"{name}: K={k} must be a multiple of {BLOCK_K} and at least {2 * BLOCK_K}")
+    dst_row, q = _scatter_args(name, total_m, n, dst_row, row_scale, dst, dst_rows, store_c)
+    if group_m is None:
+        group_m = 8 if k * n * 2 > 24 << 20 else 4
+
+    g = b.shape[0]
+    upper = m_tile_upper_bound(total_m, BLOCK_M, g)
+    launcher = _compile_grouped_bf16_scatter(
+        layout, upper, n, k, g, q, row_scale is not None, store_c,
+        BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, GROUP_M=group_m, xcd_band=32,
+    )
+    dst = jnp.zeros((q, n), jnp.bfloat16) if dst is None else dst
+    # Launcher buffer slots: A 0, B 1, C 2, m_tiles 3, dst_row 4, row_scale 5, dst 6. dst is input 5 (the output C has
+    # no input slot) and is aliased to output 1. row_scale is a one-element placeholder the kernel never reads
+    # without a scale; C is one under store_c="none", where the kernel stores no C row.
+    c_size = total_m * n if store_c != "none" else 1
+    c, out = flydsl_call(
+        a.reshape(-1),
+        b.reshape(-1),
+        _m_tile_table(group_offsets, upper),
+        dst_row,
+        jnp.zeros((1,), jnp.float32) if row_scale is None else row_scale,
+        dst.reshape(-1),
+        kernel=launcher,
+        out_shape=(
+            jax.ShapeDtypeStruct((c_size,), jnp.bfloat16),
+            jax.ShapeDtypeStruct((q * n,), jnp.bfloat16),
+        ),
+        scalars={"c_n": n},
+        output_positions=[2, 6],
+        input_output_aliases={5: 1},
+    )
+    out = out.reshape(q, n)
+    if store_c == "none":
+        return None, out
+    c = c.reshape(total_m, n)
+    return (zero_outside(c, group_offsets) if store_c == "all" and zero_outside_groups else c), out
+
+
+def grouped_gemm_bf16_nn_scatter(
+    a: jax.Array,
+    b: jax.Array,
+    group_offsets: jax.Array,
+    dst_row: jax.Array,
+    *,
+    row_scale: jax.Array | None = None,
+    dst: jax.Array | None = None,
+    dst_rows: int | None = None,
+    store_c: str = "all",
+    zero_outside_groups: bool = True,
+) -> tuple[jax.Array | None, jax.Array]:
+    """:func:`grouped_gemm_bf16_nn` with a row-scatter epilogue.
+
+    Each computed row ``r`` (inside ``[group_offsets[0], group_offsets[-1])``) with ``dst_row[r]`` in ``[0, Q)`` is
+    also written to ``dst[dst_row[r]] = bf16(f32(C[r]) * row_scale[r] + 0.0)``: the stored bf16 row of C, scaled in
+    float32 and rounded once more (without ``row_scale``, the row of C with ``-0.0`` turned into ``+0.0``). The
+    in-range entries of ``dst_row`` must be distinct (unchecked; a duplicate gives an undefined row). Not
+    differentiable: ``jax.grad`` through it raises.
+
+    Args:
+        a, b, group_offsets: as for :func:`grouped_gemm_bf16_nn` (no ``row_index``). N must be a multiple of 256.
+        dst_row: ``[M]`` integer destination row per row of ``a``; an entry outside ``[0, Q)`` is not scattered.
+        row_scale: ``[M]`` float32 per-row scale, or None.
+        dst: ``[Q, N]`` bf16, updated in place (aliased to the second output); rows nobody scatters to keep their
+            values. Donate it to the enclosing ``jax.jit`` or carry it through a ``lax.scan``, otherwise XLA copies
+            it first; under ``jax.vmap`` each batch element updates its own copy of ``dst``. With None a zero
+            ``[dst_rows, N]`` buffer is used.
+        dst_rows: Q when ``dst`` is None, a static int (each Q compiles its own kernel). ``Q * N * 2`` must stay
+            below 2**31.
+        store_c: "all" (C as :func:`grouped_gemm_bf16_nn` returns it, zero outside the groups), "unscattered"
+            (only the rows inside the groups that are not scattered are defined) or "none" (C is not stored).
+        zero_outside_groups: as for :func:`grouped_gemm_bf16_nn`; only matters for ``store_c="all"``.
+
+    Returns:
+        ``(C, dst)``: C is ``[M, N]`` bf16, or None for ``store_c="none"``; dst is ``[Q, N]`` bf16.
+    """
+    require_gfx950("grouped_gemm_bf16_nn_scatter")
+    return _grouped_scatter(
+        "nn", a, b, group_offsets, dst_row, row_scale, dst, dst_rows, store_c, zero_outside_groups, None
+    )
+
+
+def grouped_gemm_bf16_nt_scatter(
+    a: jax.Array,
+    b: jax.Array,
+    group_offsets: jax.Array,
+    dst_row: jax.Array,
+    *,
+    row_scale: jax.Array | None = None,
+    dst: jax.Array | None = None,
+    dst_rows: int | None = None,
+    store_c: str = "all",
+    zero_outside_groups: bool = True,
+) -> tuple[jax.Array | None, jax.Array]:
+    """:func:`grouped_gemm_bf16_nt` with the row-scatter epilogue of :func:`grouped_gemm_bf16_nn_scatter`.
+
+    ``a`` is ``[M, K]``, ``b`` is ``[G, N, K]``; the other arguments and the result are as there.
+    """
+    require_gfx950("grouped_gemm_bf16_nt_scatter")
+    return _grouped_scatter(
+        "nt", a, b, group_offsets, dst_row, row_scale, dst, dst_rows, store_c, zero_outside_groups, 4
+    )
 
 
 @jax.custom_vjp
