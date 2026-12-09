@@ -80,6 +80,22 @@ def test_matches_per_group_reference(rng, offsets, sizes):
     assert max_rel_err(got, _reference(a, b, offsets, sizes)) < TOL
 
 
+@pytest.mark.parametrize("groups", [64, 65, 96, 128, 256])
+@pytest.mark.parametrize("trans_c", [False, True])
+def test_more_groups_than_a_wave(rng, groups, trans_c):
+    """The dispatch order is ranked one group per lane of a 64-lane wave; every group must still be computed once."""
+    out_m, out_n = 128, 256
+    sizes = rng.integers(0, 160, groups)
+    offs = jnp.asarray(np.concatenate([[0], np.cumsum(sizes)]), jnp.int32)
+    m = int(offs[-1])
+    a = jnp.asarray(rng.standard_normal((m, out_m)) / 8, jnp.bfloat16)
+    b = jnp.asarray(rng.standard_normal((m, out_n)) / 8, jnp.bfloat16)
+    got = np.asarray(grouped_gemm_bf16_wgrad(a, b, offs, trans_c=trans_c), np.float32)
+    want = _reference(a, b, offs, sizes, trans_c=trans_c)
+    err = np.abs(got - want).max(axis=(1, 2)) / (np.abs(want).max() + 1e-9)
+    assert not np.nonzero(err > TOL)[0].tolist()
+
+
 def test_padding_is_never_read(rng, offsets):
     """Each expert's unused tail is filled with 1e4; reading any of it would
     swamp the result, so a correct output proves masked_k bounds the K loop."""
