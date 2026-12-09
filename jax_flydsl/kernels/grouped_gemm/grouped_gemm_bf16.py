@@ -18,10 +18,13 @@ Forked from Primus-Turbo primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kern
 flydsl_call), launcher buffer params are annotated ``fx.Tensor`` (flydsl_call needs
 them to classify params), the NT/NN compiles are lru_cached like the wgrad one
 already was, the persistent ``cap_cu`` grid is not supported, the NT/NN compiles
-reject nt_vmcnt outside 0..3, the variable-K kernel ranks its dispatch order only for
-up to 64 groups (one wave of lanes; past that the ranking mapped several tile slots onto
-one group and left others unwritten), and the NN and variable-K kernels can gather their
-A rows through a row index (``gather_rows`` > 0; see ``_gather_row_offset``).
+reject nt_vmcnt outside 0..3, the variable-K kernel ranks its dispatch order only
+for up to 64 groups (one wave of lanes; past that the ranking mapped several tile
+slots onto one group and left others unwritten), the NN and variable-K kernels can
+gather their A rows through a row index (``gather_rows`` > 0; see
+``_gather_row_offset``), and the variable-K tile takes an ``epilogue`` hook, which
+``_compile_grouped_bf16_wgrad_accum`` uses to accumulate into a stacked float32
+buffer instead of storing a bf16 gradient.
 
 The variable-K kernel:
 
@@ -63,6 +66,7 @@ from jax_flydsl.kernels.gemm_bf16 import (
     gemm_bf16_nn_tile,
     gemm_bf16_nt_tile,
 )
+from jax_flydsl.kernels import buffer_ops as _buffer_ops
 from jax_flydsl.kernels.buffer_ops import create_llvm_ptr, get_element_ptr
 from jax_flydsl.kernels.gemm_helper import (
     BLOCK_K,
@@ -77,6 +81,7 @@ from jax_flydsl.kernels.gemm_helper import (
     group_m_tile_decode,
     make_bf16_buffer_tensor_rebased,
     make_bf16_fp16_tile_tensor,
+    make_row_band_resource,
     make_value_attrs,
     wait_barrier,
     wave_lane_with_rank,
@@ -258,10 +263,14 @@ def grouped_gemm_bf16_variable_k_tile(
     gather_index=None,
     gather_rows=0,
     total_m=0,
+    epilogue=None,
 ):
     """``gather_rows`` > 0: ``A`` is a ``[gather_rows, OUT_M]`` source and token row ``t`` of the group reads source
     row ``row_index[m_start + t]`` (``gather_index`` is the int64 base of that s32[total_m] table); an index outside
-    ``[0, gather_rows)`` reads zeros. The row offsets change every 64-row K step, so each is loaded two steps ahead."""
+    ``[0, gather_rows)`` reads zeros. The row offsets change every 64-row K step, so each is loaded two steps ahead.
+
+    ``epilogue``: None, or the caller's store in place of the bf16 store into ``C`` (``C`` is then unused);
+    see ``_acc_epilogue``. Untransposed only."""
     CHUNK = 4
     GATHER = gather_rows > 0
     WGRAD_WAVES = 8  # fixed 8 waves per block
@@ -326,7 +335,10 @@ def grouped_gemm_bf16_variable_k_tile(
     a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, bf16_ir, wave_id, chunk_stride=lds_chunk_stride)
     b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, bf16_ir, wave_id, chunk_stride=lds_chunk_stride)
     out_ty = fx.Float16 if out_fp16 else fx.BFloat16
-    if const_expr(trans_c):
+    assert epilogue is None or not trans_c, "an epilogue takes the untransposed tile"
+    if const_expr(epilogue is not None):
+        store_c = None
+    elif const_expr(trans_c):
         store_c = StoreCBf16(C, G * OUT_N, OUT_M, out_ty, cache_modifier=c_cache_modifier)
     else:
         store_c = StoreCBf16(C, G * OUT_M, OUT_N, out_ty, cache_modifier=c_cache_modifier)
@@ -441,6 +453,9 @@ def grouped_gemm_bf16_variable_k_tile(
             rocdl.sched_barrier(0)
             rocdl.s_barrier()
             b1 = b_s2r.load(b_cur1)
+            # Refilling b_cur0 here is safe only because S2RLoaderTr16x32Bf16Wide drains its own LDS reads
+            # (lgkmcnt(0) inside the asm block): the b0 reads above are complete before the barrier before this.
+            # A loader whose reads the backend waits on lazily would reopen the Primus-Turbo #724 window here.
             b_g2s.load(b_cur0, b0_off + (k + 2) * b_k_step)
             rocdl.s_barrier()
             rocdl.sched_barrier(0)
@@ -499,7 +514,17 @@ def grouped_gemm_bf16_variable_k_tile(
     c10 = [Vec(fx.memref_load_vec(reg)) for reg in acc10]
     c11 = [Vec(fx.memref_load_vec(reg)) for reg in acc11]
 
-    if const_expr(trans_c):
+    if const_expr(epilogue is not None):
+        # The caller's store: the two row bands (c00|c01 and c10|c11), each split into its two column halves.
+        epilogue(
+            ((c00, c01), (c10, c11)),
+            group_idx,
+            block_m * BLOCK_M + wave_m * (NTA16 * 16),
+            block_n * BLOCK_N + wave_n * (NTB16 * 16),
+            NTA16,
+            NTB16,
+        )
+    elif const_expr(trans_c):
         local_m = block_m * BLOCK_M + wave_m * (NTA16 * 16)
         local_n = block_n * BLOCK_N + wave_n * (NTB16 * 16)
         for cfrag, q_row, q_col in (
@@ -691,6 +716,280 @@ def _compile_grouped_bf16_wgrad(
         ).launch(grid=grid, block=(512, 1, 1), stream=stream)
 
     return launch_grouped_variable_k
+
+
+# Weight-gradient accumulation modes of ``_compile_grouped_bf16_wgrad_accum``, per [G, OUT_M, OUT_N] layer slab of a
+# stacked float32 accumulator: "init" stores the gradient, "accum" adds it to what the slab holds (beta = 1), "final"
+# leaves the slab alone and writes slab + gradient in bf16 to a separate [G, OUT_M, OUT_N] output.
+ACC_MODES = ("init", "accum", "final")
+
+
+def _acc_epilogue(acc_bases, d_base, layer, *, G, OUT_M, OUT_N, n_parts, mode, round_bf16, lds_block_m, lds_block_n,
+                  mask_n):
+    """The variable-K tile's store for ``_compile_grouped_bf16_wgrad_accum``.
+
+    The accumulator is ``n_parts`` float32 buffers [L, G, OUT_M, OUT_N / n_parts], part p holding output columns
+    [p * PW, (p + 1) * PW): a tile never straddles two parts (PW is a BLOCK_N multiple), so the part is picked once per
+    tile on a wave-uniform test. Each row band gets a buffer resource re-based in 64-bit arithmetic and bounded by its
+    slab's last row, so rows past OUT_M are dropped by the hardware bounds check. ``round_bf16`` rounds the tile's
+    float32 sum to bf16 before the add, which makes every mode bit-identical to the bf16 kernel followed by an XLA
+    float32 add. Module level so the kernel's AST rewriter leaves its Python control flow alone."""
+    pw = OUT_N // n_parts
+    lane = fx.thread_idx.x % 64
+    lane_col = lane % 16
+    lane_row = (lane // 16) * 4
+
+    def store(bands, group_idx, row0, col0, nta, ntb):
+        if n_parts == 1:
+            src_base, pcol0 = acc_bases[0], col0
+        else:
+            in0 = col0 < fx.Int32(pw)
+            src_base = arith.select(in0, acc_bases[0], acc_bases[1])
+            pcol0 = ArithValue(arith.select(in0, col0, col0 - fx.Int32(pw)), signed=True)
+        slab = layer * fx.Int32(G) + group_idx
+        for band_row, frags in ((0, bands[0]), (lds_block_m, bands[1])):
+            acc_rsrc = make_row_band_resource(
+                src_base, slab * fx.Int32(OUT_M) + row0 + band_row, (slab + 1) * fx.Int32(OUT_M), pw, 4
+            )
+            keys = [
+                (ti, r, q, j)
+                for ti in range(nta)
+                for r in range(4)
+                for q in range(len(frags))
+                for j in range(ntb)
+            ]
+
+            def col_in_part(q, j):
+                return pcol0 + (q * lds_block_n + j * 16) + lane_col
+
+            def acc_off(ti, r, q, j):
+                return (lane_row + (ti * 16 + r)) * fx.Int32(pw) + col_in_part(q, j)
+
+            def col_ok(q, j):
+                return col_in_part(q, j) < fx.Int32(pw) if mask_n else None
+
+            prev = {}
+            if mode != "init":
+                # Every read-back is in flight before the first add waits on one.
+                for key in keys:
+                    prev[key] = _buffer_ops.buffer_load(
+                        acc_rsrc, acc_off(*key), vec_width=1, dtype=fx.Float32.ir_type, mask=col_ok(*key[2:])
+                    )
+            if mode == "final":
+                d_rsrc = make_row_band_resource(
+                    d_base, group_idx * fx.Int32(OUT_M) + row0 + band_row, (group_idx + 1) * fx.Int32(OUT_M), OUT_N, 2
+                )
+            for ti, r, q, j in keys:
+                val = Vec(frags[q][ti * ntb + j])[r]
+                if round_bf16:
+                    val = val.to(fx.BFloat16).to(fx.Float32)
+                if mode != "init":
+                    val = fx.Float32(prev[ti, r, q, j]) + val
+                if mode == "final":
+                    d_off = (lane_row + (ti * 16 + r)) * fx.Int32(OUT_N) + col0 + (q * lds_block_n + j * 16) + lane_col
+                    _buffer_ops.buffer_store(val.to(fx.BFloat16), d_rsrc, d_off, mask=col_ok(q, j))
+                else:
+                    _buffer_ops.buffer_store(val, acc_rsrc, acc_off(ti, r, q, j), mask=col_ok(q, j))
+
+    return store
+
+
+def check_acc_extent(L, G, OUT_M, BLOCK_M):
+    """The accumulator's row index ``(layer * G + group) * OUT_M + row`` is formed in int32 before the 64-bit re-base."""
+    if L * G * OUT_M + BLOCK_M >= 1 << 31:
+        raise ValueError(f"accumulator [{L}, {G}, {OUT_M}, ...] has too many rows for 32-bit row indices")
+
+
+@functools.lru_cache(maxsize=64)
+def _compile_grouped_bf16_wgrad_accum(
+    OUT_M,
+    OUT_N,
+    G,
+    L,
+    n_parts=1,
+    mode="accum",
+    round_bf16=True,
+    BLOCK_M=256,
+    BLOCK_N=256,
+    num_xcd=8,
+    waves_per_eu=2,
+    agpr_alloc=0,
+    lds_chunk_stride=1152,
+    group_m=4,
+    xcd_band=32,
+    gather_rows=0,
+    total_m=0,
+):
+    """``_compile_grouped_bf16_wgrad`` (untransposed) whose store accumulates into layer ``layer`` of a stacked
+    float32 accumulator instead of writing a fresh bf16 gradient; see ``ACC_MODES`` and ``_acc_epilogue``.
+
+    Buffers: A, B, ACC0, ACC1 (ACC1 a placeholder when ``n_parts`` is 1), D (the bf16 output of "final", a
+    placeholder otherwise), the two offset tables, ``layer`` (an int32[1] on the device, clamped to [0, L)), and with
+    ``gather_rows`` > 0 a ``row_index`` s32[total_m] as for ``_compile_grouped_bf16_wgrad``."""
+    if mode not in ACC_MODES:
+        raise ValueError(f"mode must be one of {ACC_MODES}, got {mode!r}")
+    if n_parts not in (1, 2) or OUT_N % n_parts or (n_parts > 1 and (OUT_N // n_parts) % BLOCK_N):
+        raise ValueError(f"n_parts={n_parts} must be 1 or 2 and split OUT_N={OUT_N} at a BLOCK_N={BLOCK_N} multiple")
+    if L < 1:
+        raise ValueError(f"the accumulator needs at least one layer, got L={L}")
+    check_acc_extent(L, G, OUT_M, BLOCK_M)
+    N_BLOCKS_M = (OUT_M + BLOCK_M - 1) // BLOCK_M
+    N_BLOCKS_N = (OUT_N + BLOCK_N - 1) // BLOCK_N
+    TILES_PER_GROUP = N_BLOCKS_M * N_BLOCKS_N
+    TOTAL = G * TILES_PER_GROUP
+    MASK_M = N_BLOCKS_M * BLOCK_M > OUT_M
+    MASK_N = N_BLOCKS_N * BLOCK_N > OUT_N
+    SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N, chunk_stride=lds_chunk_stride)
+    GATHER = gather_rows > 0
+    if GATHER:
+        assert total_m > 0
+        check_gather_extent(gather_rows, OUT_M)
+    grid = (_grid_x(TOTAL, 0), 1, 1)
+
+    # Shared by the plain and the gathered kernel; not AST-rewritten, so no device control flow of its own.
+    def _body(A, B, ACC0, ACC1, D, group_k_offsets, masked_k, layer, row_index, out_m_rt, out_n_rt):
+        _ = str(fx.thread_idx.x)
+        go_base = fx.Int64(_ptrtoint(_get_iter(group_k_offsets)))
+        gk_base = fx.Int64(_ptrtoint(_get_iter(masked_k)))
+        ri_base = fx.Int64(_ptrtoint(_get_iter(row_index))) if GATHER else None
+        layer_raw = _load_i32(fx.Int64(_ptrtoint(_get_iter(layer))), 0)
+        layer_idx = ArithValue(
+            arith.select(
+                layer_raw < fx.Int32(0),
+                fx.Int32(0),
+                arith.select(layer_raw > fx.Int32(L - 1), fx.Int32(L - 1), layer_raw),
+            ),
+            signed=True,
+        )
+        epilogue = _acc_epilogue(
+            (_buffer_ops.extract_base_index(ACC0), _buffer_ops.extract_base_index(ACC1)),
+            _buffer_ops.extract_base_index(D),
+            layer_idx,
+            G=G,
+            OUT_M=OUT_M,
+            OUT_N=OUT_N,
+            n_parts=n_parts,
+            mode=mode,
+            round_bf16=round_bf16,
+            lds_block_m=BLOCK_M // 2,
+            lds_block_n=BLOCK_N // 2,
+            mask_n=MASK_N,
+        )
+        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+        # Dispatch order ranked by a lane-resident descending rank, as in _compile_grouped_bf16_wgrad.
+        order_rank = _rank_groups_by_k(gk_base, G)
+
+        def _do_tile(pid):
+            tile = xcd_band_remap_pid(pid, TOTAL, num_xcd, xcd_band)
+            group_idx = _group_of_slot(order_rank, tile // TILES_PER_GROUP)
+            local_tile = tile % TILES_PER_GROUP
+            block_m, block_n = group_m_tile_decode(local_tile, N_BLOCKS_M, N_BLOCKS_N, group_m)
+            m_start = _load_i64_as_i32(go_base, group_idx)
+            m_end = m_start + _load_i64_as_i32(gk_base, group_idx)
+            grouped_gemm_bf16_variable_k_tile(
+                A,
+                B,
+                None,
+                group_idx,
+                block_m,
+                block_n,
+                m_start,
+                m_end,
+                lds,
+                out_m_rt,
+                out_n_rt,
+                G=G,
+                OUT_M=OUT_M,
+                OUT_N=OUT_N,
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+                lds_chunk_stride=lds_chunk_stride,
+                mask_m=MASK_M,
+                gather_index=ri_base,
+                gather_rows=gather_rows,
+                total_m=total_m,
+                epilogue=epilogue,
+            )
+
+        _do_tile(fx.block_idx.x)
+
+    attrs = (waves_per_eu, agpr_alloc, "512,512")
+
+    if GATHER:
+
+        @flyc.kernel(known_block_size=[512, 1, 1])
+        def kernel_grouped_variable_k_acc_gather(
+            A: fx.Tensor,
+            B: fx.Tensor,
+            ACC0: fx.Tensor,
+            ACC1: fx.Tensor,
+            D: fx.Tensor,
+            group_k_offsets: fx.Tensor,
+            masked_k: fx.Tensor,
+            layer: fx.Tensor,
+            row_index: fx.Tensor,
+            out_m_rt: fx.Int32,
+            out_n_rt: fx.Int32,
+        ):
+            _body(A, B, ACC0, ACC1, D, group_k_offsets, masked_k, layer, row_index, out_m_rt, out_n_rt)
+
+        @flyc.jit
+        def launch_grouped_variable_k_acc_gather(
+            A: fx.Tensor,
+            B: fx.Tensor,
+            ACC0: fx.Tensor,
+            ACC1: fx.Tensor,
+            D: fx.Tensor,
+            group_k_offsets: fx.Tensor,
+            masked_k: fx.Tensor,
+            layer: fx.Tensor,
+            row_index: fx.Tensor,
+            out_m_rt: fx.Int32,
+            out_n_rt: fx.Int32,
+            stream: fx.Stream,
+        ):
+            kernel_grouped_variable_k_acc_gather(
+                A, B, ACC0, ACC1, D, group_k_offsets, masked_k, layer, row_index, out_m_rt, out_n_rt,
+                value_attrs=make_value_attrs(*attrs),
+            ).launch(grid=grid, block=(512, 1, 1), stream=stream)
+
+        return launch_grouped_variable_k_acc_gather
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
+    def kernel_grouped_variable_k_acc(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        ACC0: fx.Tensor,
+        ACC1: fx.Tensor,
+        D: fx.Tensor,
+        group_k_offsets: fx.Tensor,
+        masked_k: fx.Tensor,
+        layer: fx.Tensor,
+        out_m_rt: fx.Int32,
+        out_n_rt: fx.Int32,
+    ):
+        _body(A, B, ACC0, ACC1, D, group_k_offsets, masked_k, layer, None, out_m_rt, out_n_rt)
+
+    @flyc.jit
+    def launch_grouped_variable_k_acc(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        ACC0: fx.Tensor,
+        ACC1: fx.Tensor,
+        D: fx.Tensor,
+        group_k_offsets: fx.Tensor,
+        masked_k: fx.Tensor,
+        layer: fx.Tensor,
+        out_m_rt: fx.Int32,
+        out_n_rt: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel_grouped_variable_k_acc(
+            A, B, ACC0, ACC1, D, group_k_offsets, masked_k, layer, out_m_rt, out_n_rt,
+            value_attrs=make_value_attrs(*attrs),
+        ).launch(grid=grid, block=(512, 1, 1), stream=stream)
+
+    return launch_grouped_variable_k_acc
 
 
 @functools.lru_cache(maxsize=64)

@@ -53,6 +53,7 @@ addopts = "-v --tb=short -p no:hypothesispytest"
 markers = [
     "integration: requires the FlyDSL compiler wheel (kernels are vendored in jax_flydsl/kernels/); auto-skips if absent",
     "multi_gpu: requires >= 2 visible devices; auto-skips otherwise",
+    "slow: large-memory or long-running; skipped unless pytest is given --run-slow",
 ]
 # Add the repo root to sys.path so pytest can resolve `from examples.X import ...`,
 # `from tests._launchers import ...`, and `from benchmarks.X import ...`. The FlyDSL

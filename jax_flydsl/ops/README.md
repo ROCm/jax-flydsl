@@ -215,6 +215,14 @@ MoE dispatch, where `idx` maps expert rows to token rows, this replaces the gath
 re-read in the up projection's weight gradient. Neither has a VJP: they are building blocks for a custom backward,
 and `grouped_gemm_bf16` itself takes no index.
 
+`grouped_gemm_bf16_wgrad_accum(a, b, offsets, acc, layer, round_bf16=...)` runs the weight gradient with a store that
+adds it into layer `layer` of a float32 accumulator `acc` `[L, G, OUT_M, OUT_N]` (or two column halves of it), so
+gradients summed over layers or microbatches need no bf16 gradient, float32 add or update-slice in between. `mode`
+is `"init"` (store), `"accum"` (add, the default) or `"final"` (return `bf16(acc[layer] + dw)`). The accumulator is
+updated in place: donate it to the enclosing `jax.jit` or carry it through a `lax.scan`, or XLA copies all of it on
+every call. `round_bf16=True` rounds `dw` to bf16 first, which makes the result bit-identical to
+`grouped_gemm_bf16_wgrad` plus a float32 add; it has no default. Not differentiable.
+
 ## Attention
 
 ```python
