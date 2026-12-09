@@ -14,7 +14,9 @@ The three GEMMs of a training step, with ``b`` laid out ``[G, K, N]`` as in
     wgrad    db[g]       = a[rows_g].T @ dout[rows_g] grouped_gemm_bf16_wgrad
 
 ``grouped_gemm_bf16`` binds them with a ``custom_vjp``; it is the op a model calls.
-Rows outside ``[group_offsets[0], group_offsets[-1])`` come back as zeros.
+Rows outside ``[group_offsets[0], group_offsets[-1])`` come back as zeros. The nn and nt
+ops can skip that zeroing pass (``zero_outside_groups=False``) for a caller that masks
+those rows itself or never reads them.
 """
 
 import jax
@@ -63,7 +65,7 @@ def _m_tile_table(group_offsets: jax.Array, upper: int, _method: str = "compare_
     return jnp.stack([g, start, rows], axis=1).astype(jnp.int32).reshape(-1)
 
 
-def _grouped_rows(compile_fn, a, b, group_offsets, n, k, group_m):
+def _grouped_rows(compile_fn, a, b, group_offsets, n, k, group_m, zero_outside_groups):
     from jax_flydsl.kernels.grouped_gemm.grouped_gemm_bf16 import m_tile_upper_bound
 
     total_m = a.shape[0]
@@ -79,19 +81,28 @@ def _grouped_rows(compile_fn, a, b, group_offsets, n, k, group_m):
         scalars={"c_n": n},
         output_positions=[2],
     )
-    return zero_outside(out.reshape(total_m, n), group_offsets)
+    out = out.reshape(total_m, n)
+    # The kernels write only the rows inside the groups; the rest of the buffer is uninitialized.
+    return zero_outside(out, group_offsets) if zero_outside_groups else out
 
 
-def grouped_gemm_bf16_nt(a: jax.Array, b: jax.Array, group_offsets: jax.Array) -> jax.Array:
+def grouped_gemm_bf16_nt(
+    a: jax.Array, b: jax.Array, group_offsets: jax.Array, *, zero_outside_groups: bool = True
+) -> jax.Array:
     """Per-expert ``out[rows_g] = a[rows_g] @ b[g].T`` -- the data gradient.
 
     Args:
         a: ``[total_M, K]`` bf16, every expert's rows stacked.
         b: ``[G, N, K]`` bf16, read in place (no transposed copy).
         group_offsets: ``[G + 1]`` ints, the first row of each expert in ``a``.
+        zero_outside_groups: zero the rows outside ``[group_offsets[0], group_offsets[-1])``
+            (default). With False they are left unwritten and hold arbitrary data, NaN and Inf
+            included, which saves a pass over the whole ``[total_M, N]`` output. Mask them with
+            ``jnp.where``, not by multiplying by zero (``0 * NaN`` is NaN). Offsets are clamped
+            either way, so this never reads or writes out of bounds.
 
     Returns:
-        ``[total_M, N]`` bf16, zero outside the groups.
+        ``[total_M, N]`` bf16, zero outside the groups unless ``zero_outside_groups=False``.
     """
     from jax_flydsl.kernels.grouped_gemm.grouped_gemm_bf16 import _compile_grouped_bf16_nt
     require_gfx950("grouped_gemm_bf16_nt")
@@ -104,19 +115,26 @@ def grouped_gemm_bf16_nt(a: jax.Array, b: jax.Array, group_offsets: jax.Array) -
     k, n = a.shape[1], b.shape[1]
     if k % BLOCK_K or k < 2 * BLOCK_K:
         raise ValueError(f"{name}: K={k} must be a multiple of {BLOCK_K} and at least {2 * BLOCK_K}")
-    return _grouped_rows(_compile_grouped_bf16_nt, a, b, group_offsets, n, k, group_m=4)
+    return _grouped_rows(_compile_grouped_bf16_nt, a, b, group_offsets, n, k, 4, zero_outside_groups)
 
 
-def grouped_gemm_bf16_nn(a: jax.Array, b: jax.Array, group_offsets: jax.Array) -> jax.Array:
+def grouped_gemm_bf16_nn(
+    a: jax.Array, b: jax.Array, group_offsets: jax.Array, *, zero_outside_groups: bool = True
+) -> jax.Array:
     """Per-expert ``out[rows_g] = a[rows_g] @ b[g]`` -- the forward.
 
     Args:
         a: ``[total_M, K]`` bf16, every expert's tokens stacked.
         b: ``[G, K, N]`` bf16 expert weights.
         group_offsets: ``[G + 1]`` ints, the first row of each expert in ``a``.
+        zero_outside_groups: zero the rows outside ``[group_offsets[0], group_offsets[-1])``
+            (default). With False they are left unwritten and hold arbitrary data, NaN and Inf
+            included, which saves a pass over the whole ``[total_M, N]`` output. Mask them with
+            ``jnp.where``, not by multiplying by zero (``0 * NaN`` is NaN). Offsets are clamped
+            either way, so this never reads or writes out of bounds.
 
     Returns:
-        ``[total_M, N]`` bf16, zero outside the groups.
+        ``[total_M, N]`` bf16, zero outside the groups unless ``zero_outside_groups=False``.
     """
     from jax_flydsl.kernels.grouped_gemm.grouped_gemm_bf16 import _compile_grouped_bf16_nn
     require_gfx950("grouped_gemm_bf16_nn")
@@ -131,7 +149,7 @@ def grouped_gemm_bf16_nn(a: jax.Array, b: jax.Array, group_offsets: jax.Array) -
         raise ValueError(f"{name}: K={k} must be a multiple of {BLOCK_K} and at least {2 * BLOCK_K}")
     # Upstream's heuristic: a taller super-tile once one expert's weight slab passes 24 MiB.
     group_m = 8 if k * n * 2 > 24 << 20 else 4
-    return _grouped_rows(_compile_grouped_bf16_nn, a, b, group_offsets, n, k, group_m)
+    return _grouped_rows(_compile_grouped_bf16_nn, a, b, group_offsets, n, k, group_m, zero_outside_groups)
 
 
 def grouped_gemm_bf16_wgrad(

@@ -192,6 +192,68 @@ def test_rows_past_the_groups_are_zero_with_their_gradient(rng):
     assert jnp.all(out[-300:] == 0) and jnp.all(da[-300:] == 0)
 
 
+def _padded(rng):
+    """Tight inputs with rows outside the groups at both ends: 40 before offsets[0], 300 after offsets[-1]."""
+    a, b, offs, dout = _tight(rng)
+    lead, tail = 40, 300
+    a = jnp.concatenate([jnp.ones((lead, K), a.dtype), a, jnp.ones((tail, K), a.dtype)])
+    dout = jnp.concatenate([jnp.ones((lead, N), dout.dtype), dout, jnp.ones((tail, N), dout.dtype)])
+    return a, b, offs + lead, dout, (lead, a.shape[0] - tail)
+
+
+@pytest.mark.parametrize("layout", ["nt", "nn"])
+def test_rows_outside_the_groups_are_zero_by_default(rng, layout):
+    a, b, offs, dout, (lo, hi) = _padded(rng)
+    out = grouped_gemm_bf16_nt(a, b, offs) if layout == "nt" else grouped_gemm_bf16_nn(dout, b, offs)
+    assert jnp.all(out[:lo] == 0) and jnp.all(out[hi:] == 0)
+
+
+@pytest.mark.parametrize("layout", ["nt", "nn"])
+def test_zero_outside_groups_false_keeps_the_rows_inside(rng, layout):
+    """The opt-out skips only the zeroing pass. The rows outside are never written, so they are not compared."""
+    a, b, offs, dout, (lo, hi) = _padded(rng)
+    op = grouped_gemm_bf16_nt if layout == "nt" else grouped_gemm_bf16_nn
+    x = a if layout == "nt" else dout
+    want = op(x, b, offs)
+    got = op(x, b, offs, zero_outside_groups=False)
+    np.testing.assert_array_equal(np.asarray(got[lo:hi]).view(np.uint16), np.asarray(want[lo:hi]).view(np.uint16))
+
+
+@pytest.mark.parametrize("zero", [True, False])
+@pytest.mark.parametrize(
+    "raw",
+    [[-40, 300, 377, 377, 512], [0, 400, 300, 377, 512], [0, 300, 377, 377, 9000]],
+    ids=["negative", "non-monotonic", "past-the-rows"],
+)
+def test_bad_offsets_are_clamped_either_way(rng, raw, zero):
+    """Out-of-range offsets give the groups of their clamped values, never an out-of-bounds access."""
+    a, b, _, _ = _tight(rng)
+    rows = a.shape[0]
+    raw = jnp.asarray(raw, jnp.int32)
+    clamped = jax.lax.cummax(jnp.clip(raw, 0, rows))
+    got = grouped_gemm_bf16_nt(a, b, raw, zero_outside_groups=zero)
+    lo, hi = int(clamped[0]), int(clamped[-1])
+    assert max_rel_err(got[lo:hi], _ragged_ref(a, b, clamped)[lo:hi]) < TOL
+    if zero:
+        assert jnp.all(got[:lo] == 0) and jnp.all(got[hi:] == 0)
+
+
+@pytest.mark.parametrize("layout", ["nt", "nn"])
+def test_zero_outside_groups_false_drops_the_output_select(rng, layout):
+    """The point of the opt-out: no elementwise pass over the [M, N] output in the lowered program."""
+    a, b, offs, dout, _ = _padded(rng)
+    op = grouped_gemm_bf16_nt if layout == "nt" else grouped_gemm_bf16_nn
+    x = a if layout == "nt" else dout
+    out_type = f"tensor<{x.shape[0]}x{N if layout == 'nt' else K}xbf16>"
+
+    def selects(zero):
+        hlo = jax.jit(lambda x_, o_: op(x_, b, o_, zero_outside_groups=zero)).lower(x, offs).as_text()
+        return sum(1 for line in hlo.splitlines() if "stablehlo.select" in line and line.rstrip().endswith(out_type))
+
+    assert selects(True) >= 1
+    assert selects(False) == 0
+
+
 def test_jit_matches_eager(rng):
     a, b, offs, dout = _tight(rng)
     b = jnp.swapaxes(b, 1, 2)

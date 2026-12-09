@@ -161,7 +161,9 @@ back. The fused MXFP8 MLP functions below do the same with less quantization.
   `jax.jit`: shapes stay static, routing only changes its contents, and there is
   no host sync. Experts with no tokens are fine.
 - Rows outside `[offsets[0], offsets[-1])`, such as a capacity-padded tail, come
-  back as zeros, and so do their gradients.
+  back as zeros, and so do their gradients. The single-direction bf16 ops can skip
+  that pass over the output with `zero_outside_groups=False`; those rows then hold
+  arbitrary data (NaN included), so mask them with `jnp.where`, not a multiply.
 - Offsets must be integers and non-decreasing within `[0, M]`. Their values cannot
   be checked at trace time, so out-of-range values are clamped on the device: bad
   offsets give wrong groups, never an out-of-bounds access.
