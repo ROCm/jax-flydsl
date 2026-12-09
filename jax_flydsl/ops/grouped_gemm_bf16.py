@@ -17,6 +17,10 @@ The three GEMMs of a training step, with ``b`` laid out ``[G, K, N]`` as in
 Rows outside ``[group_offsets[0], group_offsets[-1])`` come back as zeros. The nn and nt
 ops can skip that zeroing pass (``zero_outside_groups=False``) for a caller that masks
 those rows itself or never reads them.
+
+``grouped_gemm_bf16_nn(..., row_index=)`` and ``grouped_gemm_bf16_wgrad(..., a_row_index=)`` gather the A
+rows inside the kernel, so an MoE dispatch does not materialize the gathered copy. They are forward and
+weight-gradient building blocks with no VJP of their own.
 """
 
 import jax
@@ -65,17 +69,20 @@ def _m_tile_table(group_offsets: jax.Array, upper: int, _method: str = "compare_
     return jnp.stack([g, start, rows], axis=1).astype(jnp.int32).reshape(-1)
 
 
-def _grouped_rows(compile_fn, a, b, group_offsets, n, k, group_m, zero_outside_groups):
+def _grouped_rows(compile_fn, a, b, group_offsets, n, k, group_m, zero_outside_groups, row_index=None):
     from jax_flydsl.kernels.grouped_gemm.grouped_gemm_bf16 import m_tile_upper_bound
 
-    total_m = a.shape[0]
+    total_m = a.shape[0] if row_index is None else row_index.shape[0]
     g = b.shape[0]
     upper = m_tile_upper_bound(total_m, BLOCK_M, g)
-    launcher = compile_fn(upper, n, k, g, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, GROUP_M=group_m, xcd_band=32)
+    gather = {} if row_index is None else {"gather_rows": a.shape[0], "total_m": total_m}
+    launcher = compile_fn(upper, n, k, g, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, GROUP_M=group_m, xcd_band=32, **gather)
+    extra = () if row_index is None else (row_index,)
     out = flydsl_call(
         a.reshape(-1),
         b.reshape(-1),
         _m_tile_table(group_offsets, upper),
+        *extra,
         kernel=launcher,
         out_shape=jax.ShapeDtypeStruct((total_m * n,), jnp.bfloat16),
         scalars={"c_n": n},
@@ -84,6 +91,24 @@ def _grouped_rows(compile_fn, a, b, group_offsets, n, k, group_m, zero_outside_g
     out = out.reshape(total_m, n)
     # The kernels write only the rows inside the groups; the rest of the buffer is uninitialized.
     return zero_outside(out, group_offsets) if zero_outside_groups else out
+
+
+def _row_index_i32(name: str, row_index: jax.Array, a: jax.Array) -> jax.Array:
+    """Validate a gather index for the ``[R, K]`` source ``a`` and return it as int32.
+
+    The kernel reads zeros for an index outside ``[0, R)``. Indices are mapped to ``R`` before the int32
+    cast, so a wide integer such as ``2**32 + 5`` reads zeros instead of wrapping to row 5.
+    """
+    from jax_flydsl.kernels.grouped_gemm.grouped_gemm_bf16 import check_gather_extent
+
+    if row_index.ndim != 1 or not jnp.issubdtype(row_index.dtype, jnp.integer):
+        raise ValueError(f"{name}: row_index must be a 1-D integer array, got {row_index.shape} {row_index.dtype}")
+    if a.ndim != 2:
+        raise ValueError(f"{name}: the gather source must be 2D, got {a.shape}")
+    n_src = a.shape[0]
+    check_gather_extent(n_src, a.shape[1])
+    ok = (row_index >= 0) & (row_index < n_src)
+    return jnp.where(ok, row_index, n_src).astype(jnp.int32)
 
 
 def grouped_gemm_bf16_nt(
@@ -119,19 +144,27 @@ def grouped_gemm_bf16_nt(
 
 
 def grouped_gemm_bf16_nn(
-    a: jax.Array, b: jax.Array, group_offsets: jax.Array, *, zero_outside_groups: bool = True
+    a: jax.Array,
+    b: jax.Array,
+    group_offsets: jax.Array,
+    *,
+    zero_outside_groups: bool = True,
+    row_index: jax.Array | None = None,
 ) -> jax.Array:
     """Per-expert ``out[rows_g] = a[rows_g] @ b[g]`` -- the forward.
 
     Args:
-        a: ``[total_M, K]`` bf16, every expert's tokens stacked.
+        a: ``[total_M, K]`` bf16, every expert's tokens stacked; with ``row_index``, the ``[R, K]`` gather source.
         b: ``[G, K, N]`` bf16 expert weights.
-        group_offsets: ``[G + 1]`` ints, the first row of each expert in ``a``.
+        group_offsets: ``[G + 1]`` ints, the first row of each expert in the (gathered) operand.
         zero_outside_groups: zero the rows outside ``[group_offsets[0], group_offsets[-1])``
             (default). With False they are left unwritten and hold arbitrary data, NaN and Inf
             included, which saves a pass over the whole ``[total_M, N]`` output. Mask them with
             ``jnp.where``, not by multiplying by zero (``0 * NaN`` is NaN). Offsets are clamped
             either way, so this never reads or writes out of bounds.
+        row_index: optional ``[total_M]`` ints. Row ``r`` of the operand is then ``a[row_index[r]]``, read by
+            the kernel's A loads with no gathered copy; an index outside ``[0, R)`` reads zeros. Bitwise equal to
+            gathering first. Not differentiable: :func:`grouped_gemm_bf16` has no ``row_index``.
 
     Returns:
         ``[total_M, N]`` bf16, zero outside the groups unless ``zero_outside_groups=False``.
@@ -143,13 +176,16 @@ def grouped_gemm_bf16_nn(
     _check_bf16(name, a, b)
     if a.ndim != 2 or b.ndim != 3 or b.shape[1] != a.shape[1]:
         raise ValueError(f"{name}: need a [M, K] and b [G, K, N], got {a.shape} and {b.shape}")
-    group_offsets = checked_offsets(name, group_offsets, b.shape[0], a.shape[0])
+    if row_index is not None:
+        row_index = _row_index_i32(name, row_index, a)
+    total_m = a.shape[0] if row_index is None else row_index.shape[0]
+    group_offsets = checked_offsets(name, group_offsets, b.shape[0], total_m)
     k, n = a.shape[1], b.shape[2]
     if k % BLOCK_K or k < 2 * BLOCK_K:
         raise ValueError(f"{name}: K={k} must be a multiple of {BLOCK_K} and at least {2 * BLOCK_K}")
     # Upstream's heuristic: a taller super-tile once one expert's weight slab passes 24 MiB.
     group_m = 8 if k * n * 2 > 24 << 20 else 4
-    return _grouped_rows(_compile_grouped_bf16_nn, a, b, group_offsets, n, k, group_m, zero_outside_groups)
+    return _grouped_rows(_compile_grouped_bf16_nn, a, b, group_offsets, n, k, group_m, zero_outside_groups, row_index)
 
 
 def grouped_gemm_bf16_wgrad(
@@ -159,17 +195,21 @@ def grouped_gemm_bf16_wgrad(
     group_sizes: jax.Array | None = None,
     *,
     trans_c: bool = False,
+    a_row_index: jax.Array | None = None,
 ) -> jax.Array:
     """Per-expert ``out[g] = a[rows_g].T @ b[rows_g]`` -- the weight gradient.
 
     Args:
-        a: ``[total_M, OUT_M]`` bf16.
+        a: ``[total_M, OUT_M]`` bf16; with ``a_row_index``, the ``[R, OUT_M]`` gather source.
         b: ``[total_M, OUT_N]`` bf16, matching rows.
         group_offsets: ``[G + 1]`` ints, the first row of each expert.
         group_sizes: ``[G]`` ints, valid rows per expert. Defaults to the spans
             between offsets; pass it when each expert's span is padded, and the
             padding tail is not read.
         trans_c: emit ``[G, OUT_N, OUT_M]`` instead of ``[G, OUT_M, OUT_N]``.
+        a_row_index: optional ``[total_M]`` ints. Row ``r`` of the A operand is then ``a[a_row_index[r]]``,
+            read by the kernel with no gathered copy; an index outside ``[0, R)`` reads zeros. Bitwise equal to
+            gathering first.
 
     Returns:
         ``[G, OUT_M, OUT_N]`` bf16, or transposed if ``trans_c``.
@@ -179,22 +219,28 @@ def grouped_gemm_bf16_wgrad(
 
     name = "grouped_gemm_bf16_wgrad"
     _check_bf16(name, a, b)
-    if a.ndim != 2 or b.ndim != 2 or a.shape[0] != b.shape[0]:
+    if a_row_index is not None:
+        a_row_index = _row_index_i32(name, a_row_index, a)
+    a_rows = a.shape[0] if a_row_index is None else a_row_index.shape[0]
+    if a.ndim != 2 or b.ndim != 2 or a_rows != b.shape[0]:
         raise ValueError(f"{name}: a and b must be 2D and share the row dim, got {a.shape} and {b.shape}")
     g = group_offsets.shape[0] - 1 if group_sizes is None else group_sizes.shape[0]
-    group_offsets = checked_offsets(name, group_offsets, g, a.shape[0])
+    group_offsets = checked_offsets(name, group_offsets, g, a_rows)
     spans = group_offsets[1:] - group_offsets[:-1]
     group_sizes = spans if group_sizes is None else jnp.clip(group_sizes.astype(jnp.int32), 0, spans)
 
     out_m, out_n = a.shape[1], b.shape[1]
+    gather = {} if a_row_index is None else {"gather_rows": a.shape[0], "total_m": a_rows}
     launcher = _compile_grouped_bf16_wgrad(
-        out_m, out_n, g, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, trans_c=trans_c, group_m=4, xcd_band=32
+        out_m, out_n, g, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, trans_c=trans_c, group_m=4, xcd_band=32, **gather
     )
+    extra = () if a_row_index is None else (a_row_index,)
     out = flydsl_call(
         a.reshape(-1),
         b.reshape(-1),
         as_i64_bytes(group_offsets),
         as_i64_bytes(group_sizes),
+        *extra,
         kernel=launcher,
         out_shape=jax.ShapeDtypeStruct((g * out_m * out_n,), jnp.bfloat16),
         scalars={"out_m_rt": out_m, "out_n_rt": out_n},

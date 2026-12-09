@@ -20,7 +20,8 @@
 # launches these tiles from its torch layer); nt_vmcnt outside 0..3 is
 # rejected (check_nt_vmcnt) instead of silently racing; and Primus-Turbo
 # 0cec90ff4 (#724), the b0 lgkmcnt drain before the main loop's first phase
-# barrier, is applied by hand.
+# barrier, is applied by hand; and the NN tile can read its A rows through
+# per-row offsets (a_gather) for the grouped kernel's gathered-A variant.
 ###############################################################################
 
 """Primus-Turbo dense BF16 GEMM kernel (FlyDSL)."""
@@ -46,6 +47,7 @@ from jax_flydsl.kernels.gemm_helper import (
     emit_if_then,
     make_fp16_bf16_buffer_tensor,
     make_value_attrs,
+    swizzle_128,
     wait_barrier,
     xcd_remap_pid,
 )
@@ -94,6 +96,52 @@ def _quad_col_conds(base_col, lds_block_n, c_n):
     live0 = base_col < c_n
     live1 = base_col + lds_block_n < c_n
     return {(0, 0): live0, (0, 1): live1, (1, 0): live0, (1, 1): live1}
+
+
+class _GatherHalfOffset:
+    """Trace-time A offset for a gathered NN tile: which M half of the tile, plus the K offset in elements.
+    The pipeline only ever adds ``k * a_k_step`` (Python ints) to ``A0_gl_offset`` / ``A1_gl_offset``, so the
+    half survives to :class:`_GatherA2SLoader`, which picks that half's per-lane row offsets."""
+
+    def __init__(self, half, k_off=0):
+        self.half = half
+        self.k_off = k_off
+
+    def __add__(self, other):
+        assert isinstance(other, int), "a gathered A offset only takes trace-time K steps"
+        return _GatherHalfOffset(self.half, self.k_off + other)
+
+    __radd__ = __add__
+
+
+class _GatherA2SLoader:
+    """A-operand G2S for a gathered NN tile: one loader per M half, each with its own per-lane global offsets
+    (the gathered rows differ per half), sharing the source. The K offset rides the scalar soffset as before."""
+
+    def __init__(self, half_loaders):
+        self.halves = half_loaders
+        self.n_load_steps = half_loaders[0].n_load_steps
+
+    def load(self, lds_dst, offset, base_off=None):
+        self.halves[offset.half].load(lds_dst, fx.Int32(offset.k_off), base_off)
+
+
+def gather_a_row_offsets(lane_id, wave_id, n_rounds, row_offset, lds_block_m):
+    """Per-half per-lane element offsets for a gathered row-major [rows, K] A operand.
+
+    Same lanes, rows and swizzled columns as ``compute_global_swizzle_bf16``, but each row's global start is
+    ``row_offset(tile_row)`` (an i32 element offset, out of bounds for rows that must read zeros) instead of
+    ``tile_row * K``. Module level, so the AST rewriter leaves the trace-time loops alone."""
+    n_waves = fx.block_dim.x // 64
+    halves = []
+    for half in range(2):
+        offs = []
+        for r in range(n_rounds):
+            row = lane_id // 8 + wave_id * 8 + r * (n_waves * 8)
+            _, c = swizzle_128(row, (lane_id % 8) * 16)
+            offs.append(row_offset(row + half * lds_block_m) + c // 2)
+        halves.append(offs)
+    return halves
 
 
 @ASTRewriter.transform
@@ -548,6 +596,7 @@ def _gemm_bf16_nn_tn_tile_impl(
     b_group_base=None,
     c_cache_modifier=0,
     n_tail=0,
+    a_gather=None,
 ):
     assert BLOCK_M >= 128 and BLOCK_N >= 256 and BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
     assert K % BLOCK_K == 0, f"bf16 NN/TN needs K % {BLOCK_K} == 0 (got K={K})"
@@ -599,13 +648,24 @@ def _gemm_bf16_nn_tn_tile_impl(
     gB = make_fp16_bf16_buffer_tensor(B)
     a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
     b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
-    if a_transpose:
-        gl_off_a = compute_global_swizzle_nn_bf16_wide(lane_id, wave_id, c_m, N_LDS_STEPS_A)
+    if const_expr(a_gather is not None):
+        # Gathered A: ``A`` is the whole source and ``a_gather(tile_row)`` gives each row's element offset in it.
+        # The rows differ per M half, so the half rides the offset object instead of the soffset.
+        assert not a_transpose and N_LDS_ROUNDS == N_LDS_STEPS_A
+        A0_gl_offset = _GatherHalfOffset(0)
+        A1_gl_offset = _GatherHalfOffset(1)
+        gl_off_halves = gather_a_row_offsets(lane_id, wave_id, N_LDS_ROUNDS, a_gather, LDS_BLOCK_M)
+        a_g2s = _GatherA2SLoader(
+            [G2SLoader(a_div, offs, N_LDS_STEPS_A, fx.BFloat16.ir_type, wave_id) for offs in gl_off_halves]
+        )
     else:
-        gl_off_a = compute_global_swizzle_bf16(lane_id, wave_id, K, N_LDS_ROUNDS)
+        if a_transpose:
+            gl_off_a = compute_global_swizzle_nn_bf16_wide(lane_id, wave_id, c_m, N_LDS_STEPS_A)
+        else:
+            gl_off_a = compute_global_swizzle_bf16(lane_id, wave_id, K, N_LDS_ROUNDS)
+        a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, fx.BFloat16.ir_type, wave_id)
     gl_off_b = compute_global_swizzle_nn_bf16_wide(lane_id, wave_id, c_n, N_LDS_STEPS_B)
 
-    a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, fx.BFloat16.ir_type, wave_id)
     b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, fx.BFloat16.ir_type, wave_id)
     _out_ty = fx.Float16 if out_fp16 else fx.BFloat16
     store_c = StoreCBf16(C, c_m, c_n, _out_ty, cache_modifier=c_cache_modifier)
@@ -684,7 +744,10 @@ def gemm_bf16_nn_tile(
     b_group_base=None,
     c_cache_modifier=0,
     n_tail=0,
+    a_gather=None,
 ):
+    """``a_gather``: None, or ``tile_row -> element offset`` of that row in ``A`` (out of bounds reads zeros);
+    then ``A`` is the gather source and its rows are fetched through the offsets instead of ``tile_row * K``."""
     _gemm_bf16_nn_tn_tile_impl(
         A,
         B,
@@ -708,6 +771,7 @@ def gemm_bf16_nn_tile(
         b_group_base=b_group_base,
         c_cache_modifier=c_cache_modifier,
         n_tail=n_tail,
+        a_gather=a_gather,
     )
 
 

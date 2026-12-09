@@ -208,6 +208,13 @@ backward passes and benchmarks:
 | `grouped_gemm_bf16_wgrad(a, b, offsets, group_sizes=None)` | `a[rows_g].T @ b[rows_g]` per expert | wgrad |
 | `grouped_gemm_mxfp8_nt`, `grouped_gemm_mxfp8_wgrad` | the same on operands already quantized by `quantize_mxfp8_grouped` / `quantize_mxfp8_weights` | forward and dgrad, wgrad |
 
+`grouped_gemm_bf16_nn(..., row_index=idx)` and `grouped_gemm_bf16_wgrad(..., a_row_index=idx)` gather the A
+rows inside the kernel: `a` is then an `[R, K]` source and row `r` of the operand is `a[idx[r]]`, zeros for an
+index outside `[0, R)`. The result is bitwise equal to gathering first, without the gathered `[M, K]` copy. For an
+MoE dispatch, where `idx` maps expert rows to token rows, this replaces the gather before the up projection and its
+re-read in the up projection's weight gradient. Neither has a VJP: they are building blocks for a custom backward,
+and `grouped_gemm_bf16` itself takes no index.
+
 ## Attention
 
 ```python
