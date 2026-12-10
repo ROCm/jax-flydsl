@@ -17,10 +17,11 @@ Forked from Primus-Turbo primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kern
 (jax_flydsl.ops.grouped_gemm_bf16 builds the tile table and launches through
 flydsl_call), launcher buffer params are annotated ``fx.Tensor`` (flydsl_call needs
 them to classify params), the NT/NN compiles are lru_cached like the wgrad one
-already was, and the persistent ``cap_cu`` grid is
-not supported, the NT/NN compiles reject nt_vmcnt outside 0..3, and the variable-K
-kernel ranks its dispatch order only for up to 64 groups (one wave of lanes; past
-that the ranking mapped several tile slots onto one group and left others unwritten).
+already was, the persistent ``cap_cu`` grid is not supported, the NT/NN compiles
+reject nt_vmcnt outside 0..3, the variable-K kernel ranks its dispatch order only for
+up to 64 groups (one wave of lanes; past that the ranking mapped several tile slots onto
+one group and left others unwritten), and the NN and variable-K kernels can gather their
+A rows through a row index (``gather_rows`` > 0; see ``_gather_row_offset``).
 
 The variable-K kernel:
 
@@ -91,6 +92,13 @@ def _load_i32(base, offset):
     return ArithValue(_llvm.load(ir.IntegerType.get_signless(32), ptr))
 
 
+def _load_i32_global(base, offset):
+    """Per-lane i32 read from a global (addrspace 1) pointer: a global_load that counts only on vmcnt, where a
+    flat load would also hold lgkmcnt and stall the LDS reads waited on around it."""
+    ptr = create_llvm_ptr(base + _i64(offset) * _std_arith.constant(fx.T.i64, 4), 1)
+    return ArithValue(_llvm.load(ir.IntegerType.get_signless(32), ptr), signed=True)
+
+
 def _load_i64_as_i32(base, offset):
     # load global i64 at base[offset] and truncate to i32
     ptr = create_llvm_ptr(base, 1)  # global address space
@@ -104,6 +112,68 @@ def _load_i64_as_i32(base, offset):
     val = _llvm.LoadOp(fx.T.i64, elem, ordering=_llvm.AtomicOrdering.monotonic, alignment=8)
     trunc = _std_arith.TruncIOp(fx.T.i32, val.result)
     return ArithValue(trunc.result, signed=True)
+
+
+def _gather_row_offset(ri_base, first, live, total_m, n_src, row_pitch):
+    """``local -> element offset`` of gathered row ``row_index[first + local]`` in a ``[n_src, row_pitch]`` source.
+
+    Rows with ``local >= live``, and indices outside ``[0, n_src)``, map to ``n_src * row_pitch``: past the source
+    buffer's records, so the buffer load returns zeros. The index read is clamped to ``total_m - 1`` so a tail tile
+    never reads past ``row_index`` itself. Module level so the AST rewriter leaves it alone."""
+
+    def row_offset(local):
+        return gather_offset(load_index(local), local)
+
+    def load_index(local):
+        """Issue the index load only. Keep its arithmetic away from the issue point: anything computed from the
+        loaded value right there makes the compiler drain every load in flight behind it (vmcnt is in order)."""
+        pos = first + local
+        return _load_i32_global(ri_base, arith.select(pos < fx.Int32(total_m), pos, fx.Int32(total_m - 1)))
+
+    def gather_offset(ridx, local):
+        ok = arith.andi(local < live, arith.andi(ridx >= fx.Int32(0), ridx < fx.Int32(n_src)))
+        return arith.select(ok, ridx * fx.Int32(row_pitch), fx.Int32(n_src * row_pitch))
+
+    row_offset.load_index = load_index
+    row_offset.gather_offset = gather_offset
+    return row_offset
+
+
+def wgrad_gather_lanes(lane_id, wave_id, n_steps):
+    """(token row within a 64-row K step, column per G2S step) of each lane's A load in the variable-K kernel.
+
+    Mirrors ``compute_global_swizzle_nn_bf16_wide`` for 8 waves: step ``s`` covers k-row ``ks8 * 8 + kloc`` and
+    columns ``n64 * 64 + n_in`` with ``idx = wave + 8 s``, so ``ks8 = wave`` for every step and a lane reads one
+    token row per K step. Module level so the AST rewriter leaves the trace-time loop alone."""
+    kloc = (lane_id // 2) % 8
+    n_in = (lane_id // 16) * 16 + (lane_id % 2) * 8
+    krow = wave_id * 8 + kloc
+    cols = [step * 64 + n_in for step in range(n_steps)]
+    return krow, cols
+
+
+def gathered_load(loader, cols, row_off, lds_dst, col_off):
+    """One gathered A G2S: per-lane offsets ``row_off + col`` and the wave-uniform column base on the soffset."""
+    loader.gl_offsets = [row_off + c for c in cols]
+    loader.load(lds_dst, col_off)
+
+
+def _i32_slot():
+    return fx.make_rmem_tensor(fx.make_layout(1, 1), fx.Int32)
+
+
+def _slot_store(slot, value):
+    fx.memref_store_vec(Vec.from_elements([value], fx.Int32), slot)
+
+
+def _slot_load(slot):
+    return Vec(fx.memref_load_vec(slot))[0]
+
+
+def check_gather_extent(n_src, row_pitch):
+    """Gathered offsets are i32 element offsets and the source SRD's record count is 32-bit bytes."""
+    if n_src * row_pitch * 2 >= 1 << 32 or n_src * row_pitch + row_pitch >= 1 << 31:
+        raise ValueError(f"gather source [{n_src}, {row_pitch}] is too large for 32-bit buffer offsets")
 
 
 def _tail_quad_conds(q_row, q_col, out_m, out_n, half_m, half_n, mask_m, mask_n):
@@ -185,8 +255,15 @@ def grouped_gemm_bf16_variable_k_tile(
     trans_c=False,
     lds_chunk_stride=1152,
     mask_m=None,
+    gather_index=None,
+    gather_rows=0,
+    total_m=0,
 ):
+    """``gather_rows`` > 0: ``A`` is a ``[gather_rows, OUT_M]`` source and token row ``t`` of the group reads source
+    row ``row_index[m_start + t]`` (``gather_index`` is the int64 base of that s32[total_m] table); an index outside
+    ``[0, gather_rows)`` reads zeros. The row offsets change every 64-row K step, so each is loaded two steps ahead."""
     CHUNK = 4
+    GATHER = gather_rows > 0
     WGRAD_WAVES = 8  # fixed 8 waves per block
     assert BLOCK_M >= 128 and BLOCK_N >= 64 and BLOCK_M % 128 == 0 and BLOCK_N % 64 == 0
     N_TILES_A = BLOCK_M // 128
@@ -213,7 +290,11 @@ def grouped_gemm_bf16_variable_k_tile(
     b_base_off = _i64(m_start) * fx.Int64(OUT_N * 2)
     a_span = _i64(group_tokens) * _i64(out_m_rt) * fx.Int64(2)
     b_span = _i64(group_tokens) * _i64(out_n_rt) * fx.Int64(2)
-    gA = make_bf16_buffer_tensor_rebased(A, bf16_ir, a_base_off, a_span)
+    if const_expr(GATHER):
+        # The whole source: a gathered row can be any of its rows. B keeps the group rebase, so its K tail reads 0.
+        gA = make_bf16_buffer_tensor_rebased(A, bf16_ir, fx.Int64(0), fx.Int64(gather_rows * OUT_M * 2))
+    else:
+        gA = make_bf16_buffer_tensor_rebased(A, bf16_ir, a_base_off, a_span)
     gB = make_bf16_buffer_tensor_rebased(B, bf16_ir, b_base_off, b_span)
     a_div = fx.logical_divide(gA, fx.make_layout(1, 1))
     b_div = fx.logical_divide(gB, fx.make_layout(1, 1))
@@ -227,6 +308,12 @@ def grouped_gemm_bf16_variable_k_tile(
     b1_off = b0_off + LDS_BLOCK_N
     a_k_step = fx.Int32(BLOCK_K) * out_m_rt
     b_k_step = fx.Int32(BLOCK_K) * out_n_rt
+    if const_expr(GATHER):
+        assert WGRAD_WAVES == 8
+        a_krow, a_cols = wgrad_gather_lanes(lane_id, wave_id, N_LDS_STEPS_A)
+        a_row_off = _gather_row_offset(gather_index, m_start, group_tokens, total_m, gather_rows, OUT_M)
+        # Row offsets of K steps k+1 and k+2, carried across the runtime chunk loop.
+        a_next_rows = [_i32_slot(), _i32_slot()]
 
     NTA16 = N_TILES_A * 2
     NTB16 = (BLOCK_N // 16) // (2 * N_WAVE_N)
@@ -279,6 +366,25 @@ def grouped_gemm_bf16_variable_k_tile(
             emit_if_then(cond, _do)
 
     # An empty expert only has to store zero accumulators, so the whole fetch pipeline is skipped.
+    def _prologue_gather():
+        # The index loads were issued before this branch, ahead of every data load the drains below count.
+        r0 = a_row_off.gather_offset(a_first_idx[0], a_krow)
+        r1 = a_row_off.gather_offset(a_first_idx[1], fx.Int32(BLOCK_K) + a_krow)
+        wait_barrier(0)
+        b_g2s.load(lds.B_lds_cur_0, b0_off + 0 * b_k_step)
+        gathered_load(a_g2s, a_cols, r0, lds.A_lds_cur_0, a0_off)
+        b_g2s.load(lds.B_lds_cur_1, b1_off + 0 * b_k_step)
+        gathered_load(a_g2s, a_cols, r0, lds.A_lds_cur_1, a1_off)
+        if const_expr(persistent):
+            rocdl.s_barrier()
+        elif wave_m == 1:
+            rocdl.s_barrier()
+        wait_barrier(N_LDS_STEPS_A + N_LDS_STEPS_B)
+        b_g2s.load(lds.B_lds_next_0, b0_off + 1 * b_k_step)
+        gathered_load(a_g2s, a_cols, r1, lds.A_lds_next_0, a0_off)
+        b_g2s.load(lds.B_lds_next_1, b1_off + 1 * b_k_step)
+        wait_barrier(N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
+
     def _prologue():
         wait_barrier(0)
         b_g2s.load(lds.B_lds_cur_0, b0_off + 0 * b_k_step)
@@ -297,7 +403,14 @@ def grouped_gemm_bf16_variable_k_tile(
         b_g2s.load(lds.B_lds_next_1, b1_off + 1 * b_k_step)
         wait_barrier(N_LDS_STEPS_A + 2 * N_LDS_STEPS_B)
 
-    emit_if_then(group_tokens > 0, _prologue)
+    if const_expr(GATHER):
+        # K steps 0-2 in one round trip: one exposed index latency per tile.
+        a_first_idx = [a_row_off.load_index(fx.Int32(step * BLOCK_K) + a_krow) for step in range_constexpr(3)]
+        emit_if_then(group_tokens > 0, _prologue_gather)
+        _slot_store(a_next_rows[0], a_first_idx[1])
+        _slot_store(a_next_rows[1], a_first_idx[2])
+    else:
+        emit_if_then(group_tokens > 0, _prologue)
 
     k_iters = (group_tokens + (BLOCK_K - 1)) // BLOCK_K
     n_chunks = (k_iters + (CHUNK - 1)) // CHUNK
@@ -314,7 +427,14 @@ def grouped_gemm_bf16_variable_k_tile(
             # 4-buffer pipelined body: interleave s2r/g2s with the 4 mfma quadrants
             b0 = b_s2r.load(b_cur0)
             a0 = a_s2r.load(a_cur0)
-            a_g2s.load(a_next1, a1_off + (k + 1) * a_k_step)
+            if const_expr(GATHER):
+                # Raw indices of steps k+1 and k+2, loaded one and two steps back; offsets are formed here.
+                i_k1 = _slot_load(a_next_rows[0])
+                i_k2 = _slot_load(a_next_rows[1])
+                r_k1 = a_row_off.gather_offset(i_k1, (k + 1) * BLOCK_K + a_krow)
+                gathered_load(a_g2s, a_cols, r_k1, a_next1, a1_off)
+            else:
+                a_g2s.load(a_next1, a1_off + (k + 1) * a_k_step)
             rocdl.s_barrier()
             rocdl.sched_barrier(0)
             _mma_quad(acc00, a0, b0, live[0, 0])
@@ -334,9 +454,16 @@ def grouped_gemm_bf16_variable_k_tile(
             rocdl.sched_barrier(0)
             rocdl.s_barrier()
             # Both k+2 refills sit in the last phase, most-urgent first; issuing earlier only ages the line.
-            a_g2s.load(a_cur0, a0_off + (k + 2) * a_k_step)
+            if const_expr(GATHER):
+                gathered_load(a_g2s, a_cols, a_row_off.gather_offset(i_k2, (k + 2) * BLOCK_K + a_krow), a_cur0, a0_off)
+            else:
+                a_g2s.load(a_cur0, a0_off + (k + 2) * a_k_step)
             b_g2s.load(b_cur1, b1_off + (k + 2) * b_k_step)
             wait_barrier(2 * N_LDS_STEPS_A + N_LDS_STEPS_B)
+            if const_expr(GATHER):
+                # Step k+3's rows, issued after the drain so it never weakens it; read two phases on.
+                _slot_store(a_next_rows[0], i_k2)
+                _slot_store(a_next_rows[1], a_row_off.load_index((k + 3) * BLOCK_K + a_krow))
             rocdl.sched_barrier(0)
             _mma_quad(acc11, a1, b1, live[1, 1])
             rocdl.sched_barrier(0)
@@ -419,7 +546,12 @@ def _compile_grouped_bf16_wgrad(
     group_m=1,
     xcd_band=24,
     cap_cu=0,
+    gather_rows=0,
+    total_m=0,
 ):
+    """``gather_rows`` > 0 compiles the gathered-A variant: the launcher takes an extra ``row_index`` s32[total_m]
+    after ``masked_k``, and ``A`` is the ``[gather_rows, OUT_M]`` source whose row ``row_index[r]`` stands for
+    token row ``r`` (zeros for an index outside ``[0, gather_rows)``)."""
     # See _compile_grouped_bf16_nt: cap_cu = 0 keeps the tuned one-tile-per-WG launch.
     persistent = cap_cu > 0
     N_BLOCKS_M = (OUT_M + BLOCK_M - 1) // BLOCK_M
@@ -429,20 +561,20 @@ def _compile_grouped_bf16_wgrad(
     # A ragged OUT_M over-launches the last M block; its tail rows are dropped at store time.
     MASK_M = N_BLOCKS_M * BLOCK_M > OUT_M
     SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N, chunk_stride=lds_chunk_stride)
+    GATHER = gather_rows > 0
+    if GATHER:
+        assert total_m > 0
+        check_gather_extent(gather_rows, OUT_M)
 
-    @flyc.kernel(known_block_size=[512, 1, 1])
-    def kernel_grouped_variable_k(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        group_k_offsets: fx.Tensor,
-        masked_k: fx.Tensor,
-        out_m_rt: fx.Int32,
-        out_n_rt: fx.Int32,
-    ):
+    # _grid_x rejects cap_cu > 0, so every launch is one tile per WG. _body is shared by the plain and the
+    # gathered kernel and is not AST-rewritten, so it holds no device control flow of its own.
+    grid = (_grid_x(TOTAL, cap_cu), 1, 1)
+
+    def _body(A, B, C, group_k_offsets, masked_k, row_index, out_m_rt, out_n_rt):
         _ = str(fx.thread_idx.x)
         go_base = fx.Int64(_ptrtoint(_get_iter(group_k_offsets)))
         gk_base = fx.Int64(_ptrtoint(_get_iter(masked_k)))
+        ri_base = fx.Int64(_ptrtoint(_get_iter(row_index))) if GATHER else None
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         # Dispatch order ranked in the prologue by a lane-resident descending rank, not a host argsort.
         # Tile-independent, so it is hoisted above the persistent loop and ranked once.
@@ -483,13 +615,58 @@ def _compile_grouped_bf16_wgrad(
                 lds_chunk_stride=lds_chunk_stride,
                 mask_m=MASK_M,
                 persistent=persistent,
+                gather_index=ri_base,
+                gather_rows=gather_rows,
+                total_m=total_m,
             )
 
-        if const_expr(persistent):
-            for t in range(fx.block_idx.x, TOTAL, fx.grid_dim.x):
-                _do_tile(t)
-        else:
-            _do_tile(fx.block_idx.x)
+        _do_tile(fx.block_idx.x)
+
+    if GATHER:
+
+        @flyc.kernel(known_block_size=[512, 1, 1])
+        def kernel_grouped_variable_k_gather(
+            A: fx.Tensor,
+            B: fx.Tensor,
+            C: fx.Tensor,
+            group_k_offsets: fx.Tensor,
+            masked_k: fx.Tensor,
+            row_index: fx.Tensor,
+            out_m_rt: fx.Int32,
+            out_n_rt: fx.Int32,
+        ):
+            _body(A, B, C, group_k_offsets, masked_k, row_index, out_m_rt, out_n_rt)
+
+        @flyc.jit
+        def launch_grouped_variable_k_gather(
+            A: fx.Tensor,
+            B: fx.Tensor,
+            C: fx.Tensor,
+            group_k_offsets: fx.Tensor,
+            masked_k: fx.Tensor,
+            row_index: fx.Tensor,
+            out_m_rt: fx.Int32,
+            out_n_rt: fx.Int32,
+            stream: fx.Stream,
+        ):
+            attrs = make_value_attrs(waves_per_eu, agpr_alloc, "512,512")
+            kernel_grouped_variable_k_gather(
+                A, B, C, group_k_offsets, masked_k, row_index, out_m_rt, out_n_rt, value_attrs=attrs
+            ).launch(grid=grid, block=(512, 1, 1), stream=stream)
+
+        return launch_grouped_variable_k_gather
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
+    def kernel_grouped_variable_k(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        group_k_offsets: fx.Tensor,
+        masked_k: fx.Tensor,
+        out_m_rt: fx.Int32,
+        out_n_rt: fx.Int32,
+    ):
+        _body(A, B, C, group_k_offsets, masked_k, None, out_m_rt, out_n_rt)
 
     @flyc.jit
     def launch_grouped_variable_k(
@@ -502,7 +679,6 @@ def _compile_grouped_bf16_wgrad(
         out_n_rt: fx.Int32,
         stream: fx.Stream,
     ):
-        grid_x = fx.Int32(_grid_x(TOTAL, cap_cu))
         kernel_grouped_variable_k(
             A,
             B,
@@ -512,7 +688,7 @@ def _compile_grouped_bf16_wgrad(
             out_m_rt,
             out_n_rt,
             value_attrs=make_value_attrs(waves_per_eu, agpr_alloc, "512,512"),
-        ).launch(grid=(grid_x, 1, 1), block=(512, 1, 1), stream=stream)
+        ).launch(grid=grid, block=(512, 1, 1), stream=stream)
 
     return launch_grouped_variable_k
 
@@ -651,7 +827,12 @@ def _compile_grouped_bf16_nn(
     ab_ty=fx.BFloat16,
     out_fp16=False,
     cap_cu=0,
+    gather_rows=0,
+    total_m=0,
 ):
+    """``gather_rows`` > 0 compiles the gathered-A variant: the launcher takes an extra ``row_index`` s32[total_m]
+    after ``m_tiles``, ``A`` is the ``[gather_rows, K]`` source, and output row ``r`` multiplies source row
+    ``row_index[r]`` (zeros for an index outside ``[0, gather_rows)``)."""
     check_nt_vmcnt(nt_vmcnt)
     # See _compile_grouped_bf16_nt: cap_cu = 0 keeps the tuned one-tile-per-WG launch.
     persistent = cap_cu > 0
@@ -660,17 +841,19 @@ def _compile_grouped_bf16_nn(
     TOTAL_TILES = N_BLOCKS_M * N_BLOCKS_N
     B_GRP = N * K  # elements of one expert's weight slab
     SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N)
+    GATHER = gather_rows > 0
+    if GATHER:
+        assert total_m > 0
+        check_gather_extent(gather_rows, K)
 
-    @flyc.kernel(known_block_size=[512, 1, 1])
-    def kernel_grouped_nn(
-        A: fx.Tensor,
-        B: fx.Tensor,
-        C: fx.Tensor,
-        m_tiles: fx.Tensor,
-        c_n: fx.Int32,
-    ):
+    # _grid_x rejects cap_cu > 0, so every launch is one tile per WG. _body is shared by the plain and the
+    # gathered kernel and is not AST-rewritten, so it holds no device control flow of its own.
+    grid = (_grid_x(TOTAL_TILES, cap_cu), 1, 1)
+
+    def _body(A, B, C, m_tiles, row_index, c_n):
         _ = str(fx.thread_idx.x)
         mt_base = fx.Int64(_ptrtoint(_get_iter(m_tiles)))
+        ri_base = fx.Int64(_ptrtoint(_get_iter(row_index))) if GATHER else None
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
 
         # Free function for the same ast-rewriter reason as the NT kernel.
@@ -688,9 +871,15 @@ def _compile_grouped_bf16_nn(
             a_base = fx.Int64(_ptrtoint(_get_iter(A)))
             b_base = fx.Int64(_ptrtoint(_get_iter(B)))
             c_base = fx.Int64(_ptrtoint(_get_iter(C)))
-            # Sized by the tile's own rows: the last tile of a run is short, and a fixed BLOCK_M
-            # window would read past the end of A for the final expert.
-            a_tile = make_bf16_fp16_tile_tensor(a_base, _i64(m_row) * fx.Int64(K * 2), m_rows * fx.Int32(K))
+            a_gather = None
+            if const_expr(GATHER):
+                # The whole source, bounded by its own rows: a gathered row can be any of them.
+                a_tile = make_bf16_fp16_tile_tensor(a_base, fx.Int64(0), fx.Int32(gather_rows * K))
+                a_gather = _gather_row_offset(ri_base, m_row, m_rows, total_m, gather_rows, K)
+            else:
+                # Sized by the tile's own rows: the last tile of a run is short, and a fixed BLOCK_M
+                # window would read past the end of A for the final expert.
+                a_tile = make_bf16_fp16_tile_tensor(a_base, _i64(m_row) * fx.Int64(K * 2), m_rows * fx.Int32(K))
             b_tile = make_bf16_fp16_tile_tensor(b_base, _i64(g_idx) * fx.Int64(B_GRP * 2), B_GRP)
             c_tile = make_bf16_fp16_tile_tensor(
                 c_base, _i64(m_row) * fx.Int64(2) * _i64(c_n), m_rows * fx.Int32(N)
@@ -716,13 +905,50 @@ def _compile_grouped_bf16_nn(
                 nt_vmcnt=nt_vmcnt,
                 n_tail=N % BLOCK_N,
                 persistent=persistent,
+                a_gather=a_gather,
             )
 
-        if const_expr(persistent):
-            for t in range(fx.block_idx.x, TOTAL_TILES, fx.grid_dim.x):
-                _do_tile(t)
-        else:
-            _do_tile(fx.block_idx.x)
+        _do_tile(fx.block_idx.x)
+
+    if GATHER:
+
+        @flyc.kernel(known_block_size=[512, 1, 1])
+        def kernel_grouped_nn_gather(
+            A: fx.Tensor,
+            B: fx.Tensor,
+            C: fx.Tensor,
+            m_tiles: fx.Tensor,
+            row_index: fx.Tensor,
+            c_n: fx.Int32,
+        ):
+            _body(A, B, C, m_tiles, row_index, c_n)
+
+        @flyc.jit
+        def launch_grouped_nn_gather(
+            A: fx.Tensor,
+            B: fx.Tensor,
+            C: fx.Tensor,
+            m_tiles: fx.Tensor,
+            row_index: fx.Tensor,
+            c_n: fx.Int32,
+            stream: fx.Stream,
+        ):
+            attrs = make_value_attrs(waves_per_eu, agpr_alloc, "512,512")
+            kernel_grouped_nn_gather(A, B, C, m_tiles, row_index, c_n, value_attrs=attrs).launch(
+                grid=grid, block=(512, 1, 1), stream=stream
+            )
+
+        return launch_grouped_nn_gather
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
+    def kernel_grouped_nn(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        m_tiles: fx.Tensor,
+        c_n: fx.Int32,
+    ):
+        _body(A, B, C, m_tiles, None, c_n)
 
     @flyc.jit
     def launch_grouped_nn(
@@ -740,6 +966,6 @@ def _compile_grouped_bf16_nn(
             m_tiles,
             c_n,
             value_attrs=make_value_attrs(waves_per_eu, agpr_alloc, "512,512"),
-        ).launch(grid=(_grid_x(TOTAL_TILES, cap_cu), 1, 1), block=(512, 1, 1), stream=stream)
+        ).launch(grid=grid, block=(512, 1, 1), stream=stream)
 
     return launch_grouped_nn
