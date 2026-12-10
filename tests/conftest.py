@@ -22,6 +22,17 @@ def unwrap():
     return _unwrap
 
 
+def pytest_addoption(parser):
+    parser.addoption("--run-slow", action="store_true", default=False, help="run tests marked slow")
+
+
+@pytest.fixture(autouse=True)
+def _skip_slow_unless_asked(request):
+    """Skip any test marked ``@pytest.mark.slow`` unless pytest was given ``--run-slow``."""
+    if request.node.get_closest_marker("slow") and not request.config.getoption("--run-slow"):
+        pytest.skip("slow: pass --run-slow to run")
+
+
 @pytest.fixture(autouse=True)
 def _skip_when_multi_gpu_required(request):
     """Skip any test marked ``@pytest.mark.multi_gpu`` on < 2 visible devices."""

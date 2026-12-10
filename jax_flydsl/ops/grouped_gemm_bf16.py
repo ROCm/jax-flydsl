@@ -21,6 +21,9 @@ those rows itself or never reads them.
 ``grouped_gemm_bf16_nn(..., row_index=)`` and ``grouped_gemm_bf16_wgrad(..., a_row_index=)`` gather the A
 rows inside the kernel, so an MoE dispatch does not materialize the gathered copy. They are forward and
 weight-gradient building blocks with no VJP of their own.
+
+``grouped_gemm_bf16_wgrad_accum`` runs the weight gradient with a store that adds it into one layer of a stacked
+float32 accumulator, for gradient accumulation across layers or microbatches without a bf16 gradient in between.
 """
 
 import jax
@@ -247,6 +250,123 @@ def grouped_gemm_bf16_wgrad(
         output_positions=[2],
     )
     return out.reshape((g, out_n, out_m) if trans_c else (g, out_m, out_n))
+
+
+def _layer_i32(name: str, layer, num_layers: int) -> jax.Array:
+    """``layer`` as an int32[1], clamped to ``[0, num_layers)`` before the cast so no integer dtype can wrap."""
+    if isinstance(layer, (bool, np.bool_)):
+        raise ValueError(f"{name}: layer must be an integer scalar, got {layer!r}")
+    if isinstance(layer, (int, np.integer)):
+        return jnp.full((1,), min(max(int(layer), 0), num_layers - 1), jnp.int32)
+    layer = jnp.asarray(layer)
+    if layer.ndim != 0 or not jnp.issubdtype(layer.dtype, jnp.integer):
+        raise ValueError(f"{name}: layer must be an integer scalar, got {layer.shape} {layer.dtype}")
+    # Cap the bound at the dtype's own range: a bound past it would wrap in a narrow dtype (uint8 299 -> 43).
+    hi = min(num_layers - 1, int(jnp.iinfo(layer.dtype).max))
+    return jnp.clip(layer, 0, hi).astype(jnp.int32).reshape(1)
+
+
+def grouped_gemm_bf16_wgrad_accum(
+    a: jax.Array,
+    b: jax.Array,
+    group_offsets: jax.Array,
+    acc: jax.Array | tuple[jax.Array, jax.Array],
+    layer: jax.Array | int,
+    *,
+    round_bf16: bool,
+    mode: str = "accum",
+    group_sizes: jax.Array | None = None,
+    a_row_index: jax.Array | None = None,
+):
+    """:func:`grouped_gemm_bf16_wgrad` accumulated into one layer of a stacked float32 accumulator.
+
+    The weight gradient ``dw[g] = a[rows_g].T @ b[rows_g]`` goes into layer ``layer`` of ``acc``: a float32
+    ``[L, G, OUT_M, OUT_N]`` array, or a tuple of two ``[L, G, OUT_M, OUT_N / 2]`` arrays holding the left and right
+    column halves (``OUT_N / 2`` a multiple of 256), e.g. the gradients of two weights whose concatenation the forward
+    multiplied by. ``mode``:
+
+    * ``"init"``: ``acc[layer] = r(dw)``; returns ``acc`` with that layer replaced (same structure).
+    * ``"accum"``: ``acc[layer] += r(dw)``; returns ``acc`` with that layer updated.
+    * ``"final"``: returns ``bf16(acc[layer] + r(dw))``, ``[G, OUT_M, OUT_N]``; ``acc`` is only read.
+
+    ``r`` is the identity with ``round_bf16=False`` (the float32 sum is added unrounded), and rounds to bf16 and back
+    with ``round_bf16=True``, which makes every mode bit-identical to :func:`grouped_gemm_bf16_wgrad` followed by the
+    same float32 arithmetic in XLA. It has no default: the two differ in the low bits of every element.
+
+    In "init" and "accum" the kernel updates ``acc`` in place through an input/output alias. Donate ``acc`` to the
+    enclosing ``jax.jit`` or carry it through a ``lax.scan``; otherwise XLA first copies the whole accumulator so the
+    caller's array stays unchanged. ``layer`` is an integer scalar, clamped to ``[0, L)`` like the start index of
+    ``lax.dynamic_update_slice`` (``-1`` is layer 0); it may be traced. The other arguments are as for
+    :func:`grouped_gemm_bf16_wgrad` (untransposed output only), ``a_row_index`` included. Not differentiable, and
+    under ``jax.vmap`` each batch element updates its own copy of ``acc``.
+    """
+    from jax_flydsl.kernels.grouped_gemm.grouped_gemm_bf16 import ACC_MODES, _compile_grouped_bf16_wgrad_accum
+    require_gfx950("grouped_gemm_bf16_wgrad_accum")
+
+    name = "grouped_gemm_bf16_wgrad_accum"
+    if mode not in ACC_MODES:
+        raise ValueError(f"{name}: mode must be one of {ACC_MODES}, got {mode!r}")
+    _check_bf16(name, a, b)
+    if a_row_index is not None:
+        a_row_index = _row_index_i32(name, a_row_index, a)
+    a_rows = a.shape[0] if a_row_index is None else a_row_index.shape[0]
+    if a.ndim != 2 or b.ndim != 2 or a_rows != b.shape[0]:
+        raise ValueError(f"{name}: a and b must be 2D and share the row dim, got {a.shape} and {b.shape}")
+    g = group_offsets.shape[0] - 1 if group_sizes is None else group_sizes.shape[0]
+    group_offsets = checked_offsets(name, group_offsets, g, a_rows)
+    spans = group_offsets[1:] - group_offsets[:-1]
+    group_sizes = spans if group_sizes is None else jnp.clip(group_sizes.astype(jnp.int32), 0, spans)
+
+    parts = tuple(acc) if isinstance(acc, (tuple, list)) else (acc,)
+    out_m, out_n = a.shape[1], b.shape[1]
+    n_parts = len(parts)
+    if n_parts not in (1, 2) or out_n % n_parts:
+        raise ValueError(f"{name}: acc must be one array or two column halves, got {n_parts} for OUT_N={out_n}")
+    pw = out_n // n_parts
+    if n_parts > 1 and pw % BLOCK_N:
+        raise ValueError(f"{name}: a column half of {pw} must be a multiple of {BLOCK_N}")
+    num_layers = parts[0].shape[0] if parts[0].ndim == 4 else 0
+    for p in parts:
+        if p.dtype != jnp.float32 or p.shape != (num_layers, g, out_m, pw) or num_layers < 1:
+            raise ValueError(f"{name}: acc parts must be float32 (L >= 1, {g}, {out_m}, {pw}), got {p.dtype} {p.shape}")
+    layer_arr = _layer_i32(name, layer, num_layers)
+
+    gather = {} if a_row_index is None else {"gather_rows": a.shape[0], "total_m": a_rows}
+    launcher = _compile_grouped_bf16_wgrad_accum(
+        out_m, out_n, g, num_layers, n_parts=n_parts, mode=mode, round_bf16=bool(round_bf16),
+        BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, group_m=4, xcd_band=32, **gather,
+    )
+    flat = [p.reshape(-1) for p in parts]
+    acc1 = flat[1] if n_parts == 2 else jnp.zeros((1,), jnp.float32)
+    args = (a.reshape(-1), b.reshape(-1), flat[0], acc1, as_i64_bytes(group_offsets), as_i64_bytes(group_sizes),
+            layer_arr)
+    if a_row_index is not None:
+        args += (a_row_index,)
+    scalars = {"out_m_rt": out_m, "out_n_rt": out_n}
+    # Launcher buffer slots: A 0, B 1, ACC0 2, ACC1 3, D 4, offsets 5, sizes 6, layer 7, [row_index 8]. The bridge
+    # gives an output (aliased or not) no input slot, and lists outputs in slot order. "final" writes only D. The
+    # other modes alias each accumulator part to the output at its own slot; D (unwritten) is the last output, a
+    # one-element placeholder. With one part, ACC1 is a one-element input the kernel never reads.
+    if mode == "final":
+        out = flydsl_call(
+            *args,
+            kernel=launcher,
+            out_shape=jax.ShapeDtypeStruct((g * out_m * out_n,), jnp.bfloat16),
+            scalars=scalars,
+            output_positions=[4],
+        )
+        return out.reshape(g, out_m, out_n)
+    out_shape = [jax.ShapeDtypeStruct(f.shape, f.dtype) for f in flat] + [jax.ShapeDtypeStruct((1,), jnp.bfloat16)]
+    outs = flydsl_call(
+        *args,
+        kernel=launcher,
+        out_shape=out_shape,
+        scalars=scalars,
+        output_positions=[2 + i for i in range(n_parts)] + [4],
+        input_output_aliases={2 + i: i for i in range(n_parts)},
+    )
+    new = tuple(o.reshape(p.shape) for o, p in zip(outs[:n_parts], parts))
+    return new if isinstance(acc, (tuple, list)) else new[0]
 
 
 @jax.custom_vjp

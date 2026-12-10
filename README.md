@@ -244,7 +244,7 @@ jax_flydsl/                  the bridge
   _env.py                    detects ROCM_PATH / LLVM_PATH / XLA_FLAGS on import
   device_utils.py            dtype tables, GPU arch detection
   ops/                       JAX side: one differentiable op per module
-    grouped_gemm_bf16.py     grouped_gemm_bf16 + _nt / _nn / _wgrad
+    grouped_gemm_bf16.py     grouped_gemm_bf16 + _nt / _nn / _wgrad / _wgrad_accum
     grouped_gemm_mxfp8.py    grouped_gemm_mxfp8 + _nt / _wgrad; fused MoE MLP pieces:
                              _gate_up, _glu, _nt_glu, pack_glu_columns, unpack_glu_columns
     glu_mlp.py               grouped_glu_down_mxfp8: GLU + down projection in one op

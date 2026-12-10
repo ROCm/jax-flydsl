@@ -21,6 +21,7 @@ __all__ = [
     "grouped_gemm_bf16_nt",
     "grouped_gemm_bf16_nn",
     "grouped_gemm_bf16_wgrad",
+    "grouped_gemm_bf16_wgrad_accum",
     "grouped_gemm_mxfp8",
     "grouped_gemm_mxfp8_nt",
     "grouped_gemm_mxfp8_wgrad",
@@ -54,6 +55,7 @@ from jax_flydsl.ops.grouped_gemm_bf16 import (
     grouped_gemm_bf16_nn,
     grouped_gemm_bf16_nt,
     grouped_gemm_bf16_wgrad,
+    grouped_gemm_bf16_wgrad_accum,
 )
 from jax_flydsl.ops.glu_mlp import grouped_glu_down_mxfp8
 from jax_flydsl.ops.glu_quant import glu_quantize_mxfp8
