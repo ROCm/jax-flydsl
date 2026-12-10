@@ -18,7 +18,9 @@ Forked from Primus-Turbo primus_turbo/flydsl/grouped_gemm/grouped_gemm_bf16_kern
 flydsl_call), launcher buffer params are annotated ``fx.Tensor`` (flydsl_call needs
 them to classify params), the NT/NN compiles are lru_cached like the wgrad one
 already was, and the persistent ``cap_cu`` grid is
-not supported, and the NT/NN compiles reject nt_vmcnt outside 0..3.
+not supported, the NT/NN compiles reject nt_vmcnt outside 0..3, and the variable-K
+kernel ranks its dispatch order only for up to 64 groups (one wave of lanes; past
+that the ranking mapped several tile slots onto one group and left others unwritten).
 
 The variable-K kernel:
 
@@ -126,6 +128,29 @@ def _grid_x(total_tiles: int, cap_cu: int) -> int:
     if cap_cu > 0:
         raise NotImplementedError("cap_cu (persistent grid) is not supported in jax-flydsl")
     return total_tiles
+
+
+# The variable-K kernel ranks its groups in one wave, one group per lane: wave_rank_desc_stable reads lane i for
+# entry i, and wave_lane_with_rank finds the lane holding a rank. Past one wave of groups neither holds.
+RANK_MAX_GROUPS = 64
+
+
+def _rank_groups_by_k(gk_base, G):
+    """Descending rank of each group's row count, so the longest groups are dispatched first; one group per lane.
+
+    None for more than ``RANK_MAX_GROUPS`` groups: those dispatch in group order. Module level so the kernel's AST
+    rewriter leaves the Python ``if`` alone."""
+    if G > RANK_MAX_GROUPS:
+        return None
+    lane = fx.Int32(fx.thread_idx.x) % fx.Int32(64)
+    in_g = lane < fx.Int32(G)
+    k_lane = _load_i32(gk_base, arith.select(in_g, lane, fx.Int32(0)) * fx.Int32(2))
+    return wave_rank_desc_stable(arith.select(in_g, k_lane, fx.Int32(-1)), lane, G)
+
+
+def _group_of_slot(order_rank, slot):
+    """The group dispatched in position ``slot``: the one ranked ``slot``, or ``slot`` itself without a ranking."""
+    return slot if order_rank is None else wave_lane_with_rank(order_rank, slot)
 
 
 def m_tile_upper_bound(total_m: int, block_m: int, groups: int) -> int:
@@ -421,16 +446,13 @@ def _compile_grouped_bf16_wgrad(
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
         # Dispatch order ranked in the prologue by a lane-resident descending rank, not a host argsort.
         # Tile-independent, so it is hoisted above the persistent loop and ranked once.
-        lane = fx.Int32(fx.thread_idx.x) % fx.Int32(64)
-        in_g = lane < fx.Int32(G)
-        k_lane = _load_i32(gk_base, arith.select(in_g, lane, fx.Int32(0)) * fx.Int32(2))
-        order_rank = wave_rank_desc_stable(arith.select(in_g, k_lane, fx.Int32(-1)), lane, G)
+        order_rank = _rank_groups_by_k(gk_base, G)
 
         # Free function for the same ast-rewriter reason as the NT kernel.
         def _do_tile(pid):
             # Band-cyclic XCD assignment: runs short enough to stay inside one expert, so skew spreads.
             tile = xcd_band_remap_pid(pid, TOTAL, num_xcd, xcd_band)
-            group_idx = wave_lane_with_rank(order_rank, tile // TILES_PER_GROUP)
+            group_idx = _group_of_slot(order_rank, tile // TILES_PER_GROUP)
             local_tile = tile % TILES_PER_GROUP
             if const_expr(trans_c):
                 block_n, block_m = group_m_tile_decode(local_tile, N_BLOCKS_N, N_BLOCKS_M, group_m)

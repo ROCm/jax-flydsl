@@ -38,7 +38,7 @@ here uses removed. Each file's header lists its own changes; the table summarise
 
 | Local path (under `kernels/`) | Upstream path (under `primus_turbo/flydsl/`) | Commit | Other changes |
 |---|---|---|---|
-| `grouped_gemm/grouped_gemm_bf16.py` | `grouped_gemm/grouped_gemm_bf16_kernel.py` (gfx950 path) | `ff4898e` | Launcher buffer parameters annotated `fx.Tensor`; NT/NN compiles cached; persistent `cap_cu` grid not supported; `nt_vmcnt` outside 0..3 rejected. |
+| `grouped_gemm/grouped_gemm_bf16.py` | `grouped_gemm/grouped_gemm_bf16_kernel.py` (gfx950 path) | `ff4898e` | Launcher buffer parameters annotated `fx.Tensor`; NT/NN compiles cached; persistent `cap_cu` grid not supported; `nt_vmcnt` outside 0..3 rejected; variable-K dispatch ranking limited to 64 groups (wrong results above). |
 | `gemm_bf16.py` | `gemm/gemm_bf16_kernel.py` | `ff4898e` | `gemm_bf16_tn_tile` passes `n_tail` through; dense launchers added; `nt_vmcnt` outside 0..3 rejected; Primus-Turbo `0cec90ff4` (#724) b0 lgkmcnt drain applied by hand. |
 | `gemm_helper.py` | `utils/gemm_helper.py` | `ff4898e` | `StoreCPerTensor.store_swiglu` (GLU epilogue store) added. |
 | `prims.py` | `utils/prims.py` | `ff4898e` | Imports only, so this one is vendored. |
