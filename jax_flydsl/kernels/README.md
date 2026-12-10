@@ -11,6 +11,7 @@ wrappers live one level up in [`ops/`](../ops/README.md), under the same name.
 | `grouped_gemm/grouped_gemm_bf16.py` | Grouped NN (forward), NT (dgrad), variable-K (wgrad) | Primus-Turbo `ff4898e` |
 | `grouped_gemm/grouped_gemm_mxfp8.py` | Grouped MXFP8 NT and wgrad; reads the `*_tuned.json` files next to it | Primus-Turbo |
 | `grouped_gemm/glu_epilogue_helper.py` | The `silu(gate) * up` epilogue the MXFP8 GLU GEMM stores through | Primus-Turbo |
+| `grouped_gemm/scatter_epilogue.py` | The row-scatter store of the grouped bf16 NN/NT GEMMs (a `StoreCBf16` subclass) | local |
 | `grouped_gemm/grouped_blocks.py` | Block scheduling shared by the grouped kernels | Primus-Turbo |
 | `quantize/quantize_mxfp8.py` | MXFP8 quantization (row + column, grouped) | Primus-Turbo |
 | `quantize/mxfp8_glu_quant_kernel.py` | GLU fused into the MXFP8 quantizer, for the down projection | Primus-Turbo |

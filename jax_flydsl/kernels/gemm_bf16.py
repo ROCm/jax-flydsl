@@ -21,7 +21,9 @@
 # rejected (check_nt_vmcnt) instead of silently racing; and Primus-Turbo
 # 0cec90ff4 (#724), the b0 lgkmcnt drain before the main loop's first phase
 # barrier, is applied by hand; and the NN tile can read its A rows through
-# per-row offsets (a_gather) for the grouped kernel's gathered-A variant.
+# per-row offsets (a_gather) for the grouped kernel's gathered-A variant; and
+# the NT and NN tiles take a store_factory that replaces StoreCBf16 (the
+# grouped row-scatter epilogue).
 ###############################################################################
 
 """Primus-Turbo dense BF16 GEMM kernel (FlyDSL)."""
@@ -462,6 +464,7 @@ def gemm_bf16_nt_tile(
     c_cache_modifier=0,
     pair_n=False,
     n_tail=None,
+    store_factory=None,
 ):
     assert BLOCK_M >= 128 and BLOCK_N >= 256 and BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
     assert K % BLOCK_K == 0, f"bf16 NT needs K % {BLOCK_K} == 0 (got K={K})"
@@ -514,7 +517,8 @@ def gemm_bf16_nt_tile(
     a_g2s = G2SLoader(a_div, gl_off_a, N_LDS_STEPS_A, fx.BFloat16.ir_type, wave_id)
     b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, fx.BFloat16.ir_type, wave_id)
     _out_ty = fx.Float16 if out_fp16 else fx.BFloat16
-    store_c = StoreCBf16(C, c_m, c_n, _out_ty, cache_modifier=c_cache_modifier)
+    # ``store_factory`` swaps in another epilogue with StoreCBf16's band-store interface (the row scatter).
+    store_c = (store_factory or StoreCBf16)(C, c_m, c_n, _out_ty, cache_modifier=c_cache_modifier)
 
     def _run(pair_cols, grid, half_n, col_safe=False, b_steps=N_LDS_STEPS_B, pair_tiles=False):
         # The bodies differ only in B's column layout, so the loader is re-pointed, not duplicated.
@@ -597,6 +601,7 @@ def _gemm_bf16_nn_tn_tile_impl(
     c_cache_modifier=0,
     n_tail=0,
     a_gather=None,
+    store_factory=None,
 ):
     assert BLOCK_M >= 128 and BLOCK_N >= 256 and BLOCK_M % 128 == 0 and BLOCK_N % 256 == 0
     assert K % BLOCK_K == 0, f"bf16 NN/TN needs K % {BLOCK_K} == 0 (got K={K})"
@@ -668,7 +673,8 @@ def _gemm_bf16_nn_tn_tile_impl(
 
     b_g2s = G2SLoader(b_div, gl_off_b, N_LDS_STEPS_B, fx.BFloat16.ir_type, wave_id)
     _out_ty = fx.Float16 if out_fp16 else fx.BFloat16
-    store_c = StoreCBf16(C, c_m, c_n, _out_ty, cache_modifier=c_cache_modifier)
+    # ``store_factory`` swaps in another epilogue with StoreCBf16's band-store interface (the row scatter).
+    store_c = (store_factory or StoreCBf16)(C, c_m, c_n, _out_ty, cache_modifier=c_cache_modifier)
 
     def _run(grid, quad_conds, half_n, col_safe=False, b_steps=N_LDS_STEPS_B):
         n_a16, n_b16, w_m, w_n = grid
@@ -745,6 +751,7 @@ def gemm_bf16_nn_tile(
     c_cache_modifier=0,
     n_tail=0,
     a_gather=None,
+    store_factory=None,
 ):
     """``a_gather``: None, or ``tile_row -> element offset`` of that row in ``A`` (out of bounds reads zeros);
     then ``A`` is the gather source and its rows are fetched through the offsets instead of ``tile_row * K``."""
@@ -772,6 +779,7 @@ def gemm_bf16_nn_tile(
         c_cache_modifier=c_cache_modifier,
         n_tail=n_tail,
         a_gather=a_gather,
+        store_factory=store_factory,
     )
 
 

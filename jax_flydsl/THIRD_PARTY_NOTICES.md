@@ -38,8 +38,8 @@ here uses removed. Each file's header lists its own changes; the table summarise
 
 | Local path (under `kernels/`) | Upstream path (under `primus_turbo/flydsl/`) | Commit | Other changes |
 |---|---|---|---|
-| `grouped_gemm/grouped_gemm_bf16.py` | `grouped_gemm/grouped_gemm_bf16_kernel.py` (gfx950 path) | `ff4898e` | Launcher buffer parameters annotated `fx.Tensor`; NT/NN compiles cached; persistent `cap_cu` grid not supported; `nt_vmcnt` outside 0..3 rejected; variable-K dispatch ranking limited to 64 groups (wrong results above); gathered-A NN and variable-K variants added; variable-K `epilogue` hook and the float32 accumulate kernel (`_compile_grouped_bf16_wgrad_accum`) added. |
-| `gemm_bf16.py` | `gemm/gemm_bf16_kernel.py` | `ff4898e` | `gemm_bf16_tn_tile` passes `n_tail` through; dense launchers added; `nt_vmcnt` outside 0..3 rejected; Primus-Turbo `0cec90ff4` (#724) b0 lgkmcnt drain applied by hand; NN tile takes per-row A offsets (`a_gather`). |
+| `grouped_gemm/grouped_gemm_bf16.py` | `grouped_gemm/grouped_gemm_bf16_kernel.py` (gfx950 path) | `ff4898e` | Launcher buffer parameters annotated `fx.Tensor`; NT/NN compiles cached; persistent `cap_cu` grid not supported; `nt_vmcnt` outside 0..3 rejected; variable-K dispatch ranking limited to 64 groups (wrong results above); gathered-A NN and variable-K variants added; variable-K `epilogue` hook and the float32 accumulate kernel (`_compile_grouped_bf16_wgrad_accum`) added; NN/NT row-scatter kernels (`_compile_grouped_bf16_scatter`) added. |
+| `gemm_bf16.py` | `gemm/gemm_bf16_kernel.py` | `ff4898e` | `gemm_bf16_tn_tile` passes `n_tail` through; dense launchers added; `nt_vmcnt` outside 0..3 rejected; Primus-Turbo `0cec90ff4` (#724) b0 lgkmcnt drain applied by hand; NN tile takes per-row A offsets (`a_gather`); NT and NN tiles take a `store_factory` that replaces `StoreCBf16`. |
 | `gemm_helper.py` | `utils/gemm_helper.py` | `ff4898e` | `StoreCPerTensor.store_swiglu` (GLU epilogue store) added. |
 | `prims.py` | `utils/prims.py` | `ff4898e` | Imports only, so this one is vendored. |
 | `grouped_gemm/grouped_gemm_mxfp8.py` | `grouped_gemm/mxfp8_grouped_kernel.py` (since renamed `grouped_gemm_mxfp8_kernel.py`) | not recorded | First-call autotune race dropped (default tile used); scale-preshuffle workspace sizing moved to `nt_workspace` / `wgrad_workspace`; `glu_pair` epilogue; Primus-Turbo `a5b469f`'s K == 256 LDS-race fix applied by hand. |
@@ -48,6 +48,9 @@ here uses removed. Each file's header lists its own changes; the table summarise
 | `quantize/mxfp8_glu_quant_kernel.py` | `grouped_gemm/grouped_gemm_mxfp8_glu_kernel.py` | not recorded | Forward GLU epilogue only; input element type is a builder parameter. See the file header. |
 | `grouped_gemm/glu_epilogue_helper.py` | `utils/gemm_epilogue_helper.py` | not recorded | GLU value helpers only. |
 | `swiglu.py` | matches `utils/swiglu_kernel.py` (an older version) | not recorded | Autotune entry points removed. The match is by kernel parameter names, constants and builder signatures; upstream has since added activation and bias parameters. |
+
+`grouped_gemm/scatter_epilogue.py` is local code (jax-flydsl header), not a fork, but it subclasses the forked
+`StoreCBf16` from `gemm_helper.py` and follows its band-store layout.
 
 ## ROCm/aotriton
 

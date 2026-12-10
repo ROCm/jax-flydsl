@@ -24,7 +24,9 @@ slots onto one group and left others unwritten), the NN and variable-K kernels c
 gather their A rows through a row index (``gather_rows`` > 0; see
 ``_gather_row_offset``), and the variable-K tile takes an ``epilogue`` hook, which
 ``_compile_grouped_bf16_wgrad_accum`` uses to accumulate into a stacked float32
-buffer instead of storing a bf16 gradient.
+buffer instead of storing a bf16 gradient, and ``_compile_grouped_bf16_scatter``
+builds the NN and NT kernels with the row-scatter store of ``scatter_epilogue``
+passed to the tiles as ``store_factory``.
 
 The variable-K kernel:
 
@@ -1268,3 +1270,176 @@ def _compile_grouped_bf16_nn(
         ).launch(grid=grid, block=(512, 1, 1), stream=stream)
 
     return launch_grouped_nn
+
+
+@functools.lru_cache(maxsize=64)
+def _compile_grouped_bf16_scatter(
+    layout,
+    M_TILES,
+    N,
+    K,
+    G,
+    Q,
+    has_scale,
+    store_c,
+    BLOCK_M=256,
+    BLOCK_N=256,
+    GROUP_M=1,
+    num_xcd=8,
+    xcd_band=32,
+    waves_per_eu=2,
+):
+    """The grouped ``layout`` ("nn" or "nt") GEMM with the row-scatter epilogue of ``scatter_epilogue``: rows with
+    ``dst_row[r]`` in ``[0, Q)`` also go to ``dst[dst_row[r]]`` [Q, N], scaled by ``row_scale[r]`` when
+    ``has_scale``. ``store_c`` picks the rows of C still stored. Same tiling and schedule as
+    ``_compile_grouped_bf16_nn`` / ``_nt`` (one tile per WG). N must be a BLOCK_N multiple, so every tile takes the
+    main wave grid the epilogue's row mapping assumes."""
+    from jax_flydsl.kernels.grouped_gemm.scatter_epilogue import ScatterRowsStoreBf16
+
+    if layout not in ("nn", "nt"):
+        raise ValueError(f"layout must be 'nn' or 'nt', got {layout!r}")
+    if BLOCK_M != 256 or BLOCK_N != 256:
+        raise ValueError(f"the scatter epilogue needs 256x256 tiles, got {BLOCK_M}x{BLOCK_N}")
+    if N % BLOCK_N:
+        raise ValueError(f"the scatter epilogue needs N % {BLOCK_N} == 0, got N={N}")
+    agpr_alloc, nt_vmcnt = 0, 3
+    check_nt_vmcnt(nt_vmcnt)
+    tile_fn = gemm_bf16_nn_tile if layout == "nn" else gemm_bf16_nt_tile
+    N_BLOCKS_M = M_TILES
+    N_BLOCKS_N = N // BLOCK_N
+    TOTAL_TILES = N_BLOCKS_M * N_BLOCKS_N
+    B_GRP = N * K
+    SharedStorage = _make_shared_storage(BLOCK_M, BLOCK_N)
+    # N % 256 == 0 makes N even, so the NT tile always takes its paired-column store.
+    extra = {"pair_n": True} if layout == "nt" else {}
+    grid = (_grid_x(TOTAL_TILES, 0), 1, 1)
+
+    def _body(A, B, C, m_tiles, dst_row, row_scale, dst, c_n):
+        _ = str(fx.thread_idx.x)
+        mt_base = fx.Int64(_ptrtoint(_get_iter(m_tiles)))
+        lds = fx.SharedAllocator().allocate(SharedStorage).peek()
+
+        # Free function for the same ast-rewriter reason as the NT kernel.
+        def _do_tile(pid):
+            tile = xcd_band_remap_pid(pid, TOTAL_TILES, num_xcd, xcd_band)
+            block_m, block_n = group_m_tile_decode(tile, N_BLOCKS_M, N_BLOCKS_N, GROUP_M)
+            _e = block_m * fx.Int32(3)
+            g_idx = _load_i32(mt_base, _e)
+            m_row = _load_i32(mt_base, _e + fx.Int32(1))
+            m_rows = _readfirstlane_i32(_load_i32(mt_base, _e + fx.Int32(2)))
+
+            a_base = fx.Int64(_ptrtoint(_get_iter(A)))
+            b_base = fx.Int64(_ptrtoint(_get_iter(B)))
+            c_base = fx.Int64(_ptrtoint(_get_iter(C)))
+            a_tile = make_bf16_fp16_tile_tensor(a_base, _i64(m_row) * fx.Int64(K * 2), m_rows * fx.Int32(K))
+            b_tile = make_bf16_fp16_tile_tensor(b_base, _i64(g_idx) * fx.Int64(B_GRP * 2), B_GRP)
+            c_tile = make_bf16_fp16_tile_tensor(c_base, _i64(m_row) * fx.Int64(N * 2), m_rows * fx.Int32(N))
+            row_off = _i64(m_row) * fx.Int64(4)
+            index_addr = fx.Int64(_ptrtoint(_get_iter(dst_row))) + row_off
+            scale_addr = fx.Int64(_ptrtoint(_get_iter(row_scale))) + row_off if has_scale else None
+            dst_addr = fx.Int64(_ptrtoint(_get_iter(dst)))
+
+            def store_factory(C_, c_m, c_n_, out_ty, cache_modifier=0):
+                # Static N: the launch always passes c_n == N, and the scatter offsets need it at trace time.
+                return ScatterRowsStoreBf16(
+                    C_,
+                    c_m,
+                    N,
+                    out_ty,
+                    cache_modifier,
+                    dst_addr=dst_addr,
+                    n_dst_rows=Q,
+                    index_addr=index_addr,
+                    scale_addr=scale_addr,
+                    half_rows=BLOCK_M // 2,
+                    store_c=store_c,
+                )
+
+            tile_fn(
+                a_tile,
+                b_tile,
+                c_tile,
+                m_rows,
+                c_n,
+                lds,
+                fx.Int32(0),
+                block_n,
+                K=K,
+                BLOCK_M=BLOCK_M,
+                BLOCK_N=BLOCK_N,
+                n_blocks=N_BLOCKS_N,
+                GROUP_M=GROUP_M,
+                num_xcd=num_xcd,
+                nt_vmcnt=nt_vmcnt,
+                n_tail=0,
+                store_factory=store_factory,
+                **extra,
+            )
+
+        _do_tile(fx.block_idx.x)
+
+    if layout == "nn":
+
+        @flyc.kernel(known_block_size=[512, 1, 1])
+        def kernel_grouped_nn_scatter(
+            A: fx.Tensor,
+            B: fx.Tensor,
+            C: fx.Tensor,
+            m_tiles: fx.Tensor,
+            dst_row: fx.Tensor,
+            row_scale: fx.Tensor,
+            dst: fx.Tensor,
+            c_n: fx.Int32,
+        ):
+            _body(A, B, C, m_tiles, dst_row, row_scale, dst, c_n)
+
+        @flyc.jit
+        def launch_grouped_nn_scatter(
+            A: fx.Tensor,
+            B: fx.Tensor,
+            C: fx.Tensor,
+            m_tiles: fx.Tensor,
+            dst_row: fx.Tensor,
+            row_scale: fx.Tensor,
+            dst: fx.Tensor,
+            c_n: fx.Int32,
+            stream: fx.Stream,
+        ):
+            attrs = make_value_attrs(waves_per_eu, agpr_alloc, "512,512")
+            kernel_grouped_nn_scatter(A, B, C, m_tiles, dst_row, row_scale, dst, c_n, value_attrs=attrs).launch(
+                grid=grid, block=(512, 1, 1), stream=stream
+            )
+
+        return launch_grouped_nn_scatter
+
+    @flyc.kernel(known_block_size=[512, 1, 1])
+    def kernel_grouped_nt_scatter(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        m_tiles: fx.Tensor,
+        dst_row: fx.Tensor,
+        row_scale: fx.Tensor,
+        dst: fx.Tensor,
+        c_n: fx.Int32,
+    ):
+        _body(A, B, C, m_tiles, dst_row, row_scale, dst, c_n)
+
+    @flyc.jit
+    def launch_grouped_nt_scatter(
+        A: fx.Tensor,
+        B: fx.Tensor,
+        C: fx.Tensor,
+        m_tiles: fx.Tensor,
+        dst_row: fx.Tensor,
+        row_scale: fx.Tensor,
+        dst: fx.Tensor,
+        c_n: fx.Int32,
+        stream: fx.Stream,
+    ):
+        attrs = make_value_attrs(waves_per_eu, agpr_alloc, "512,512")
+        kernel_grouped_nt_scatter(A, B, C, m_tiles, dst_row, row_scale, dst, c_n, value_attrs=attrs).launch(
+            grid=grid, block=(512, 1, 1), stream=stream
+        )
+
+    return launch_grouped_nt_scatter
